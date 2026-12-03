@@ -228,6 +228,20 @@ before `QWidget::event` so Tab does not move the focus. Keys that are down
 are released when the screen or the window loses the focus and before a
 menu command runs.
 
+### Clipboard paste (personal Qt fork)
+
+Use **Ctrl+Shift+V** or **Edit > Paste** while the terminal screen has
+focus. The clipboard is typed using emulated key presses, at one character
+every 80 ms. It is local to the Qt window; no desktop-wide shortcut is
+required. The initial implementation supports single-line printable ASCII
+with the US terminal keyboard layout and the normal typing-key mappings.
+Trailing CR/LF characters are discarded, but embedded newlines, tabs and
+other unsupported characters cause the whole paste to be rejected. Paste
+does not press Enter; submit commands manually. Typing a key, switching
+focus or invoking another menu command cancels any remaining characters.
+The terminal's normal field and keyboard restrictions still apply; paste
+does not inspect host field boundaries, inhibit state or Caps Lock.
+
 ## Ending
 
 Closing the window asks about an unsaved or changed profile; then the
