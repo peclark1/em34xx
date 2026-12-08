@@ -82,7 +82,8 @@ public:
     static constexpr uint64_t kTimeoutMs = 5000;
     static constexpr uint64_t kInitialQuietMs = 40;
 
-    bool start(ClipboardPaste queue, uint64_t now, const PasteFeedback& feedback) {
+    bool start(ClipboardPaste queue, uint64_t now, const PasteFeedback& feedback,
+               bool experiment_idle_only = false) {
         if (waiting_) {
             // Replace the remaining queue, but never discard the outstanding
             // stroke's acknowledgment or move the request to another session.
@@ -95,7 +96,8 @@ public:
         restart_ = false;
         queue_ = std::move(queue);
         status_ = queue_.empty() ? PasteStatus::Complete : PasteStatus::Running;
-        adaptive_ = feedback.supported;
+        idle_only_ = feedback.supported && experiment_idle_only;
+        adaptive_ = feedback.supported && !idle_only_;
         baseline_ = feedback.events;
         session_ = feedback.session;
         first_ = true;
@@ -126,7 +128,7 @@ public:
     void advance(uint64_t now, const PasteFeedback& f, bool keyboard_idle,
                  Position position, Inject inject) {
         if (!working()) return;
-        if (adaptive_ && (!f.supported || !f.online || f.session != session_)) {
+        if ((adaptive_ || idle_only_) && (!f.supported || !f.online || f.session != session_)) {
             abort();
             return;
         }
@@ -173,6 +175,9 @@ public:
                 due_ = now + kInitialQuietMs;
             }
             if (now < due_ || !keyboard_idle || !f.modifiers_clear) return;
+        } else if (idle_only_) {
+            if (f.inhibited || now >= deadline_) { abort(); return; }
+            if (now < due_ || !keyboard_idle) return;
         } else if (now < due_) {
             return;
         }
@@ -190,6 +195,11 @@ public:
             baseline_ = f.events;
             waiting_ = true;
             deadline_ = now + kTimeoutMs;
+        } else if (idle_only_) {
+            // Deliberately do not inspect controller acceptance or modifier
+            // state: the experiment isolates the keyboard-idle hypothesis.
+            due_ = now;
+            deadline_ = now + kTimeoutMs;
         } else {
             due_ = now + kClipboardPasteIntervalMs;
             if (queue_.empty()) status_ = PasteStatus::Complete;
@@ -199,7 +209,7 @@ public:
 private:
     ClipboardPaste queue_;
     PasteStatus status_ = PasteStatus::Idle;
-    bool adaptive_ = false, waiting_ = false, first_ = true, restart_ = false;
+    bool adaptive_ = false, idle_only_ = false, waiting_ = false, first_ = true, restart_ = false;
     uint64_t session_ = 0, baseline_ = 0, due_ = 0, deadline_ = 0;
     uint8_t expected_position_ = 0;
     bool expected_shift_ = false;

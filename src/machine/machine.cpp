@@ -6,6 +6,8 @@
 #include "util/strings.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 
 namespace em34xx {
 
@@ -197,9 +199,15 @@ uint64_t Machine::paste_time_ms() const {
 
 bool Machine::start_paste(ClipboardPaste queue) {
     const auto feedback = line_host_->paste_feedback();
-    if (!paste_flow_.start(std::move(queue), paste_time_ms(), feedback)) return false;
-    line_host_->set_paste_polling(paste_flow_.working() && paste_flow_.adaptive());
-    LOG_DEBUG("paste", "paste started: %s", feedback.supported ? "adaptive" : "timed fallback");
+    // Development-only A/B/C experiment. Do not ship this selector upstream.
+    const char* env = std::getenv("EM34XX_PASTE_EXPERIMENT");
+    const std::string_view mode = env ? env : "fast";
+    const bool idle_only = mode == "idle";
+    const bool fast = mode != "idle" && mode != "ack";
+    if (!paste_flow_.start(std::move(queue), paste_time_ms(), feedback, idle_only)) return false;
+    line_host_->set_paste_polling(paste_flow_.working() && paste_flow_.adaptive() && fast);
+    LOG_DEBUG("paste", "paste started: %s", !feedback.supported ? "timed fallback" :
+              idle_only ? "keyboard idle only" : fast ? "acceptance plus fast polls" : "acceptance with normal polls");
     return true;
 }
 

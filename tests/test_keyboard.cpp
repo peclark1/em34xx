@@ -855,3 +855,28 @@ TEST_CASE("queued paste is discarded when the outstanding stroke is rejected or 
         CHECK(count == 1);
     }
 }
+
+TEST_CASE("experimental keyboard-idle paste waits for the keyboard but not controller acceptance") {
+    ClipboardPaste q;
+    REQUIRE(q.start(std::string_view("ab")));
+    PasteFlow flow;
+    PasteFeedback f;
+    f.supported = f.online = true;
+    f.inhibited = false;
+    f.session = 1;
+    unsigned count = 0;
+    auto pos = [](uint32_t) { return uint8_t(0); };
+    auto inject = [&](PasteStroke) { ++count; return true; };
+    REQUIRE(flow.start(std::move(q), 0, f, true));
+    CHECK_FALSE(flow.adaptive());
+    flow.advance(40, f, true, pos, inject);
+    CHECK(count == 1);
+    flow.advance(41, f, false, pos, inject);
+    CHECK(count == 1);
+    flow.advance(42, f, true, pos, inject);
+    CHECK(count == 2);
+    CHECK(flow.working());
+    flow.advance(43, f, true, pos, inject);
+    CHECK(flow.status() == PasteStatus::Complete);
+    CHECK(f.events == 0);
+}
