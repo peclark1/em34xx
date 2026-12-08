@@ -40,6 +40,8 @@ void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
     paste_feedback_.position = a.position;
     paste_feedback_.shift = a.shift;
     paste_feedback_.accepted = false;
+    paste_feedback_.scan = a.scan;
+    paste_feedback_.ebcdic = a.kind == K::Character ? a.ebcdic : 0;
     switch (a.kind) {
     case K::Character: {
         const auto result = session_.key_data(a.ebcdic);

@@ -18,6 +18,9 @@ struct PasteFeedback {
     uint8_t position = 0;   // set-3 position of the last character
     bool shift = false;
     bool accepted = false;
+    // Temporary diagnostic fields for the isolated punctuation experiment.
+    uint8_t scan = 0;
+    uint8_t ebcdic = 0;
 };
 
 } // namespace em34xx

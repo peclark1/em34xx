@@ -232,6 +232,7 @@ private:
     DisplaySource* display_ = nullptr;
     KeyboardSink* keyboard_ = nullptr;
     PasteFlow paste_flow_;
+    uint64_t paste_probe_event_ = 0;
     Tube tube_;
     NonVolatileStore* nvram_ = nullptr;
     LineKind line_;   // the model's (ModelInfo::line)

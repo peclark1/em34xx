@@ -198,6 +198,7 @@ uint64_t Machine::paste_time_ms() const {
 bool Machine::start_paste(ClipboardPaste queue) {
     const auto feedback = line_host_->paste_feedback();
     if (!paste_flow_.start(std::move(queue), paste_time_ms(), feedback)) return false;
+    paste_probe_event_ = feedback.events;
     LOG_DEBUG("paste", "paste started: %s", feedback.supported ? "adaptive" : "timed fallback");
     return true;
 }
@@ -213,6 +214,14 @@ void Machine::stop_paste_for_reset() {
 void Machine::tick_paste() {
     const auto feedback = line_host_->paste_feedback();
     const auto old = paste_flow_.status();
+    // Isolated diagnostic: observe only events during an active paste,
+    // not ordinary typed keys. Use only non-sensitive test strings.
+    if (old == PasteStatus::Running && feedback.supported && feedback.events != paste_probe_event_) {
+        LOG_DEBUG("pasteprobe", "event=%llu scan=%02X position=%02X shift=%u ebcdic=%02X accepted=%u",
+                  (unsigned long long)feedback.events, unsigned(feedback.scan), unsigned(feedback.position),
+                  unsigned(feedback.shift), unsigned(feedback.ebcdic), unsigned(feedback.accepted));
+        paste_probe_event_ = feedback.events;
+    }
     paste_flow_.advance(paste_time_ms(), feedback, keyboard_ && keyboard_->paste_idle(),
         [this](uint32_t hid) { return keyboard_ ? keyboard_->paste_position(hid) : uint8_t(0); },
         [this](PasteStroke s) { return paste_key(s.hid, s.shift); });
