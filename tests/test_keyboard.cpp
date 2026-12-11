@@ -933,6 +933,7 @@ TEST_CASE("navigation requires the correct accepted operator action") {
             REQUIRE(count == 2);
             f.events++;
             f.position = 0x32;
+            f.shift = true; // uppercase B requires the Shift acknowledgment
             f.action = PasteAction::Character;
             ++f.cursor;
             flow.advance(42, f, true, pos, inject);
