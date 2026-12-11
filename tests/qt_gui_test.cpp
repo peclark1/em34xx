@@ -429,8 +429,8 @@ int main(int argc, char** argv) {
                  if (!d) return false;
                  bool says = false;
                  for (QLabel* l : d->findChildren<QLabel*>())
-                     says = says || l->text().contains(QStringLiteral("No terminal can run yet"));
-                 if (!says) fail("the first-start ROM dialog does not ask for one model's images");
+                     says = says || l->text().contains(QStringLiteral("No ROM images found. Import them to continue."));
+                 if (!says) fail("the first-start ROM dialog does not ask to import ROM images");
                  shot(d, "first-start-roms");
                  return click(d, "Close");
              }},
