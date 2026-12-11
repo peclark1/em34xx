@@ -30,6 +30,10 @@ public:
         f.cursor = session_.cursor_row() * f.cols + session_.cursor_col();
         f.host_epoch = session_.host_epoch();
         session_.paste_input_span(f.field_start, f.field_end);
+        const auto field = session_.paste_field();
+        f.form_start = field.start; f.form_end = field.end;
+        f.form_next = field.next; f.form_newline = field.newline;
+        f.form_tail = field.tail;
         return f;
     }
     const StationIdentity& identity() const { return identity_; }

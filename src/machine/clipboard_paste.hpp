@@ -83,6 +83,7 @@ public:
         // route it into line-command fields; require explicit Paste Fields.
         if (mode == PasteMode::Auto && newline && tab) return false;
         block_ = mode == PasteMode::Auto && newline;
+        field_ = mode == PasteMode::Field || tab;
         pending_ = std::move(parsed);
         return true;
     }
@@ -103,8 +104,9 @@ public:
             if (s.action == PasteAction::NewLine) { s.hid = hid; s.shift = shift; }
     }
     bool block() const { return block_; }
+    bool field() const { return field_; }
     bool empty() const { return pending_.empty(); }
-    void cancel() { pending_.clear(); block_ = false; }
+    void cancel() { pending_.clear(); block_ = field_ = false; }
     std::optional<PasteStroke> peek() const {
         if (empty()) return std::nullopt;
         return pending_.front();
@@ -126,7 +128,7 @@ public:
 
 private:
     std::deque<PasteStroke> pending_;
-    bool block_ = false;
+    bool block_ = false, field_ = false;
 };
 
 
@@ -140,21 +142,23 @@ public:
     static constexpr uint64_t kInitialQuietMs = 40;
 
     bool start(ClipboardPaste queue, uint64_t now, const PasteFeedback& feedback) {
-        if (queue.needs_navigation() && !feedback.supported) return false;
-        if (queue.block() && (feedback.cols <= 0 || feedback.rows <= 0)) return false;
+        if ((queue.needs_navigation() || queue.field()) && !feedback.supported) return false;
+        if ((queue.block() || queue.field()) && (feedback.cols <= 0 || feedback.rows <= 0)) return false;
         if (waiting_) {
             // Replace the remaining queue, but never discard the outstanding
             // stroke's acknowledgment or move the request to another session.
             if (!feedback.supported || !feedback.online || feedback.session != session_) return false;
             queue_ = std::move(queue);
-            block_initialized_ = aligning_ = false;
+            block_initialized_ = aligning_ = field_initialized_ = false;
+            segment_start_ = -1; segment_full_ = false;
             status_ = PasteStatus::Running;
             restart_ = true;
             return true;
         }
         restart_ = false;
         queue_ = std::move(queue);
-        block_initialized_ = aligning_ = false;
+        block_initialized_ = aligning_ = field_initialized_ = false;
+        segment_start_ = -1; segment_full_ = false;
         status_ = queue_.empty() ? PasteStatus::Complete : PasteStatus::Running;
         adaptive_ = feedback.supported;
         baseline_ = feedback.events;
@@ -191,7 +195,8 @@ public:
             abort();
             return;
         }
-        if (status_ == PasteStatus::Running && queue_.block() && block_initialized_ &&
+        if (status_ == PasteStatus::Running && ((queue_.block() && block_initialized_) ||
+             (queue_.field() && field_initialized_)) &&
             (f.host_epoch != block_epoch_ || f.cols != block_cols_ || f.rows != block_rows_)) {
             // If a stroke is already outstanding, drain it before accepting
             // a replacement rather than abandoning its acknowledgment.
@@ -215,7 +220,7 @@ public:
                     waiting_ = false;
                     baseline_ = f.events;
                     if (status_ != PasteStatus::Running) return;
-                    if (queue_.empty()) {
+                    if (queue_.empty() && !queue_.field()) {
                         status_ = PasteStatus::Complete;
                         return;
                     }
@@ -250,7 +255,8 @@ public:
         }
 
         expected_cursor_min_ = expected_cursor_max_ = -1;
-        const auto stroke = queue_.block() ? block_stroke(f) : queue_.next();
+        const auto stroke = queue_.block() ? block_stroke(f) :
+            queue_.field() ? field_stroke(f) : queue_.next();
         if (!stroke) {
             if (status_ == PasteStatus::Running) status_ = PasteStatus::Complete;
             return;
@@ -339,6 +345,102 @@ private:
         }
     }
 
+    // Field mode treats separators as logical field boundaries, not as
+    // unconditional keypresses. A full field may already have advanced.
+    std::optional<PasteStroke> field_stroke(const PasteFeedback& f) {
+        auto fail = [&]() -> std::optional<PasteStroke> { abort(); return std::nullopt; };
+        const auto valid_field = [&]() {
+            return f.form_start >= 0 && f.cursor >= f.form_start && f.cursor < f.form_end &&
+                   f.form_end <= f.rows * f.cols;
+        };
+        const auto move = [&](PasteStroke stroke, int target) -> std::optional<PasteStroke> {
+            expected_cursor_min_ = expected_cursor_max_ = target;
+            return stroke;
+        };
+        if (f.cols <= 0 || f.rows <= 0 || f.cursor < 0 || f.cursor >= f.rows * f.cols)
+            return fail();
+        if (!field_initialized_) {
+            if (!valid_field()) return fail();
+            field_initialized_ = true;
+            block_epoch_ = f.host_epoch;
+            block_rows_ = f.rows;
+            block_cols_ = f.cols;
+        }
+        for (;;) {
+            const auto next = queue_.peek();
+            if (!next) {
+                // Clear an old suffix in the final partially filled field
+                // using native Field Exit, not spaces or direct buffer edits.
+                // Its normal cursor advance may wrap at the end of a form;
+                // no further characters are queued in that case.
+                if (segment_start_ >= 0 && !segment_full_) {
+                    if (!valid_field() || f.form_start != segment_start_) return fail();
+                    if (f.form_tail > 0) {
+                        if (f.form_next < 0) return fail();
+                        segment_start_ = -1;
+                        return move({0x28, false, PasteAction::FieldExit}, f.form_next);
+                    }
+                }
+                return std::nullopt;
+            }
+            if (next->action == PasteAction::Tab || next->action == PasteAction::NewLine) {
+                const bool newline = next->action == PasteAction::NewLine;
+                if (segment_full_) {
+                    const int target = newline ? segment_newline_ : segment_next_;
+                    if (target <= segment_start_ || f.cursor != segment_next_) return fail();
+                    if (f.cursor == target) {
+                        // Automatic advance already satisfied the separator.
+                        queue_.next();
+                        segment_start_ = -1; segment_full_ = false;
+                        continue;
+                    }
+                    // A full field may advance to another field on the same
+                    // row when the requested separator is New Line.
+                    if (!newline || !valid_field() || f.form_newline != target ||
+                        target <= f.cursor) return fail();
+                    queue_.next();
+                    segment_start_ = -1; segment_full_ = false;
+                    return move(*next, target);
+                }
+                if (!valid_field() || (segment_start_ >= 0 && f.form_start != segment_start_))
+                    return fail();
+                const int target = newline ? f.form_newline : f.form_next;
+                if (target <= f.cursor) return fail();
+                if (segment_start_ >= 0 && f.form_tail > 0) {
+                    // Field Exit clears the suffix. For New Line, only
+                    // use it if its advance can still reach the exact target.
+                    if (f.form_next <= f.cursor || f.form_next > target) return fail();
+                    if (f.form_next == target) {
+                        queue_.next();
+                        segment_start_ = -1;
+                    } else {
+                        segment_full_ = true;
+                        segment_next_ = f.form_next;
+                        segment_newline_ = target;
+                    }
+                    return move({0x28, false, PasteAction::FieldExit}, f.form_next);
+                }
+                queue_.next();
+                segment_start_ = -1;
+                return move(*next, target);
+            }
+            if (next->action != PasteAction::Character || segment_full_ || !valid_field())
+                return fail();
+            if (segment_start_ < 0) segment_start_ = f.form_start;
+            if (f.form_start != segment_start_ || queue_.line_remaining() > f.form_end - f.cursor)
+                return fail();
+            const bool last = f.cursor + 1 == f.form_end;
+            const int target = last ? f.form_next : f.cursor + 1;
+            if (target < 0) return fail();
+            if (last) {
+                segment_full_ = true;
+                segment_next_ = f.form_next;
+                segment_newline_ = f.form_newline;
+            }
+            return move(*queue_.next(), target);
+        }
+    }
+
     ClipboardPaste queue_;
     PasteStatus status_ = PasteStatus::Idle;
     bool adaptive_ = false, waiting_ = false, first_ = true, restart_ = false;
@@ -351,6 +453,8 @@ private:
     int block_rows_ = 0, block_cols_ = 0, block_row_ = 0, block_col_ = 0;
     int block_margin_ = 0, block_initial_field_ = -1, block_field_col_ = 0;
     int expected_cursor_min_ = -1, expected_cursor_max_ = -1;
+    bool field_initialized_ = false, segment_full_ = false;
+    int segment_start_ = -1, segment_next_ = -1, segment_newline_ = -1;
 };
 
 } // namespace em34xx

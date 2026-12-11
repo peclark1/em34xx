@@ -912,6 +912,8 @@ TEST_CASE("navigation requires the correct accepted operator action") {
         PasteFeedback f;
         f.supported = f.online = f.modifiers_clear = true;
         f.inhibited = false;
+        f.rows = 3; f.cols = 20; f.cursor = 5;
+        f.form_start = 5; f.form_end = 15; f.form_next = 25; f.form_newline = 25;
         REQUIRE(flow.start(std::move(q), 0, f));
         unsigned count = 0;
         auto pos = [](uint32_t hid) -> uint8_t { return hid == 0x2b ? 0x0d : 0x32; };
@@ -922,6 +924,7 @@ TEST_CASE("navigation requires the correct accepted operator action") {
         f.accepted = true;
         f.position = 0x0d;
         f.action = wrong ? PasteAction::Character : PasteAction::Tab;
+        f.cursor = f.form_start = 25; f.form_end = 35; f.form_next = 45;
         flow.advance(41, f, true, pos, inject);
         if (wrong) {
             CHECK(flow.status() == PasteStatus::Failed);
@@ -931,6 +934,7 @@ TEST_CASE("navigation requires the correct accepted operator action") {
             f.events++;
             f.position = 0x32;
             f.action = PasteAction::Character;
+            ++f.cursor;
             flow.advance(42, f, true, pos, inject);
             CHECK(flow.status() == PasteStatus::Complete);
         }

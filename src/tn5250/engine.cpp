@@ -1598,6 +1598,45 @@ bool Engine::paste_input_span(int& start, int& end) const {
     return true;
 }
 
+PasteField Engine::paste_field() const {
+    PasteField out;
+    const int fi = field_index_at(cursor_);
+    if (fi < 0 || insert_ || hex_ || fer_wait_) return out;
+    const Field& f = fields_[size_t(fi)];
+    // Initially support ordinary overwrite fields. Field-exit-required,
+    // signed numeric, right-adjusted and auto-AID fields need separate
+    // completion semantics; fail closed instead of submitting data.
+    if (f.bypass() || f.shift() == 6 || f.signed_numeric() || f.fer() ||
+        f.adjust() != 0 || f.auto_enter() || f.fcw(0x85) == 0x01 ||
+        cursor_ > f.last_enterable()) return out;
+    out.start = f.start;
+    out.end = f.last_enterable() + 1;
+    const int cp = progression_target(fi);
+    const int n = cp >= 0 ? cp : next_input_field(f.start, true);
+    if (n >= 0) out.next = fields_[size_t(n)].start;
+    const int next_row = (cursor_ / cols_ + 1) * cols_;
+    for (const Field& candidate : fields_) {
+        if (!candidate.bypass() && candidate.start >= next_row) {
+            out.newline = candidate.start;
+            break;
+        }
+    }
+    if (out.newline < 0) {
+        const int first = next_input_field(-1, true);
+        if (first >= 0) out.newline = fields_[size_t(first)].start;
+    }
+    // Never disclose the actual contents or occupied length of hidden
+    // fields. Clearing their suffix always uses the entire remaining span.
+    if (attr_nondisplay(f.attr)) out.tail = out.end - cursor_;
+    else {
+        for (int a = out.end - 1; a >= cursor_; --a) {
+            const uint8_t ch = cells_[size_t(a)].ch;
+            if (ch != kNull && ch != kBlank) { out.tail = a - cursor_ + 1; break; }
+        }
+    }
+    return out;
+}
+
 bool Engine::input_capable(int addr) const {
     const int fi = field_index_at(addr);
     return fi >= 0 && !fields_[size_t(fi)].bypass();

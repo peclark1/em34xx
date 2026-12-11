@@ -137,6 +137,7 @@ public:
     uint64_t generation() const override { return generation_; }
     uint64_t host_epoch() const override { return host_epoch_; }
     bool paste_input_span(int& start, int& end) const override;
+    PasteField paste_field() const override;
     Rect take_dirty() override;
     unsigned take_alarms() override;
     void snapshot(ScreenSnapshot& out) const override;

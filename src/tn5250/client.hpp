@@ -68,6 +68,7 @@ public:
     bool paste_input_span(int& start, int& end) const override {
         return engine_.paste_input_span(start, end);
     }
+    PasteField paste_field() const override { return engine_.paste_field(); }
     Rect take_dirty() override { return engine_.take_dirty(); }
     unsigned take_alarms() override { return engine_.take_alarms(); }
     void snapshot(ScreenSnapshot& out) const override { engine_.snapshot(out); }

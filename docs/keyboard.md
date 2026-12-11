@@ -366,8 +366,13 @@ to **column-aligned block paste**: each line starts at the original
 cursor column on the next screen row. Confirmed physical cursor keys
 perform the movement. A single line of tab-separated text selects
 field navigation. Edit > Paste Fields (also in the context menu) explicitly
-selects native field navigation: Tab sends Field Advance and embedded
-line breaks send New Line. Ordinary Paste refuses mixed tabs and embedded
+selects field-aware form paste. Tab selects the next input field; New
+Line selects the next row's first input field. If the last character
+already advanced there, the separator is consumed without another key.
+Shorter values replace the remainder of an existing value using Field
+Exit when needed, including the final field. Empty segments skip fields
+without clearing them. A final Field Exit can return the cursor to the
+first field, but no further data is typed there. Ordinary Paste refuses mixed tabs and embedded
 line breaks rather than guessing whether they are source indentation or
 form navigation. Convert source tabs to spaces before block paste.
 These are terminal navigation keys, not literal data, and never synthesize
@@ -381,9 +386,12 @@ multi-row field. Hidden, bypass, auto-enter and forward-edge-trigger fields
 are not block targets. Cursor movement must reach the requested position;
 unexpected movement, host records or input inhibition stop the queue.
 Earlier lines can remain typed after a later line fails. Start with Insert
-and Caps Lock off. Field navigation follows the native input-field layout;
-ordinary single-line and field paste can still trigger host-defined automatic
-field advance or auto-enter. This does not insert SEU source rows, scroll
+and Caps Lock off. Field paste checks each value fits before typing,
+and verifies the expected destination on every stroke. It stops on
+unsupported fields (including auto-enter, forward-edge-trigger, signed
+numeric, field-exit-required and right-adjusted fields), unexpected host
+records or backward navigation with values remaining. Ordinary single-line
+paste retains its original automatic field advance/auto-enter behavior. This does not insert SEU source rows, scroll
 pages or submit a list of commands. Multi-line and tab paste are refused
 when adaptive TN5250 feedback is unavailable, including raw links,
 multiple displays and 3270. Single-line paste retains its existing fallback.

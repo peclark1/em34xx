@@ -256,6 +256,13 @@ struct Record {
 // ---------------------------------------------------------------------------
 // The session as the controller sees it
 
+// Geometry only: no field contents are returned to clipboard clients.
+struct PasteField {
+    int start = -1, end = -1; // exclusive end
+    int next = -1, newline = -1;
+    int tail = 0; // nonzero when the untyped suffix needs clearing
+};
+
 class DisplaySession {
 public:
     virtual ~DisplaySession() = default;
@@ -280,6 +287,7 @@ public:
     virtual bool paste_input_span(int& start, int& end) const {
         (void)start; (void)end; return false;
     }
+    virtual PasteField paste_field() const { return {}; }
     // Region changed since the last call (cells only; a size change marks
     // the whole screen). Clears the accumulated region.
     virtual Rect take_dirty() = 0;

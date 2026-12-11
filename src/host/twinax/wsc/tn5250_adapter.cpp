@@ -96,13 +96,14 @@ void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
         const int after = session_.cursor_row() * session_.cols() + session_.cursor_col();
         paste_feedback_.accepted = result == tn5250::KeyResult::Accepted && !a.alt &&
             after != before && !session_.indicators().input_inhibited;
-    } else if (k == Key::NewLine || k == Key::FieldAdvance) {
-        paste_feedback_.action = k == Key::NewLine ? PasteAction::NewLine : PasteAction::Tab;
+    } else if (k == Key::NewLine || k == Key::FieldAdvance || k == Key::FieldExit) {
+        paste_feedback_.action = k == Key::NewLine ? PasteAction::NewLine :
+            k == Key::FieldExit ? PasteAction::FieldExit : PasteAction::Tab;
         const int after = session_.cursor_row() * session_.cols() + session_.cursor_col();
-        // Never continue a clipboard queue after wrapping to an earlier
-        // field, staying in place, an error, or a host input lock.
+        // Tab/New Line must move forward. Field Exit may wrap only at
+        // the end of a form; the scheduler validates the exact target.
         paste_feedback_.accepted = result == tn5250::KeyResult::Accepted && !a.alt &&
-            after > before && !session_.indicators().input_inhibited;
+            (k == Key::FieldExit || after > before) && !session_.indicators().input_inhibited;
     }
 }
 

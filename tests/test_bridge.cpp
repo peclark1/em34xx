@@ -6,6 +6,8 @@
 #include "tn5250_test_util.hpp"
 
 #include "host/twinax/wsc/tn5250_bridge.hpp"
+#include "host/twinax/wsc/tn5250_adapter.hpp"
+#include "input/set3_keyboard.hpp"
 #include "machine/clipboard_paste.hpp"
 #include "ebcdic/codepage.hpp"
 #include "tn5250/record.hpp"
@@ -646,6 +648,7 @@ TEST_CASE("tn5250 bridge: multiline navigation is confirmed without submitting a
                     break;
                 case PasteAction::NewLine: f.press(enhanced ? 0x5a : 0x0c); break;
                 case PasteAction::Tab: f.press(enhanced ? 0x0d : 0x20); break;
+                case PasteAction::FieldExit: f.press(enhanced ? 0x5a : 0x2d); break;
                 default: return false;
                 }
                 if (s.shift) f.press(enhanced ? 0x92 : 0xd7);
@@ -656,13 +659,106 @@ TEST_CASE("tn5250 bridge: multiline navigation is confirmed without submitting a
                 return !flow.working();
             }));
             CHECK(flow.status() == PasteStatus::Complete);
-            CHECK(injected == 3);
-            REQUIRE(b.run_until([&] { return f.cursor() == 6u * 80 + 53; }));
+            CHECK(injected == 4);
+            REQUIRE(b.run_until([&] { return f.cursor() == 5u * 80 + 52; }));
             CHECK(f.cell(5, 52) == 0xc1); // user field is monocase
             CHECK(f.cell(6, 52) == 0x00); // password is nondisplay
             CHECK(client_records(server->sent()).empty());
 
         }
+    }
+}
+
+TEST_CASE("field paste: CRTLIB exact-width values consume tabs and replace defaults") {
+    // Three prompt-style fields: library 10, type 5, description 50.
+    // The description has a longer old value in the shorter-value case.
+    using namespace em34xx::tn5250;
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        tn5250_test::Host host;
+        host.write(tn5250_test::cat({
+            {0x04, 0x40, 0x04, 0x11, 0, 8},
+            {0x11, 0x06, 0x10, 0x1d, 0x40, 0x20, 0x24, 0, 10},
+            {0x11, 0x07, 0x10, 0x1d, 0x40, 0x20, 0x24, 0, 5}, tn5250_test::eb("*PROD"),
+            {0x11, 0x08, 0x10, 0x1d, 0x40, 0x20, 0x24, 0, 50}, tn5250_test::eb("*BLANK"),
+            {0x13, 0x06, 0x11, 0x04, 0x52, 0, 0}
+        }));
+        Tn5250DisplayAdapter adapter(host.e);
+        auto feedback = [&] {
+            auto f = adapter.paste_feedback();
+            f.supported = f.online = f.modifiers_clear = true;
+            return f;
+        };
+        REQUIRE(feedback().form_start == 5 * 80 + 16);
+        REQUIRE(feedback().form_end - feedback().form_start == 10);
+        const std::string text = scenario == 0 ? "PASTETEST2\t*TEST\tClipboard test library" :
+                                 scenario == 1 ? "PASTETEST2\t*TEST\tX" :
+                                 scenario == 2 ? "PASTETEST22\t*TEST" :
+                                 scenario == 3 ? "PASTET2\t*TEST\tX\tBAD" :
+                                                 "PASTET2\t*TEST\tX";
+        ClipboardPaste q;
+        REQUIRE(q.start(std::string_view(text)));
+        PasteFlow flow;
+        REQUIRE(flow.start(std::move(q), 0, feedback()));
+        unsigned tabs = 0, exits = 0, chars = 0;
+        const auto pos = [](uint32_t hid) { return Set3Keyboard::hid_to_set3(KeyboardType::Terminal122, hid); };
+        const auto inject = [&](PasteStroke s) {
+            OperatorAction a;
+            a.position = pos(s.hid);
+            a.shift = s.shift;
+            if (s.action == PasteAction::Character) {
+                a.kind = OperatorAction::Kind::Character;
+                bool found = false;
+                for (unsigned ch = 0x20; ch <= 0x7e; ++ch) {
+                    const auto candidate = paste_stroke(ch);
+                    if (candidate.hid == s.hid && candidate.shift == s.shift) {
+                        a.ebcdic = tn5250_test::eb(std::string(1, char(ch)))[0];
+                        found = true; break;
+                    }
+                }
+                if (!found) return false;
+                ++chars;
+            } else if (s.action == PasteAction::Tab || s.action == PasteAction::FieldExit) {
+                a.kind = OperatorAction::Kind::Function;
+                a.function = s.action == PasteAction::Tab ? KeyFunction::Tab : KeyFunction::FieldExit;
+                if (s.action == PasteAction::Tab) ++tabs; else ++exits;
+            } else return false;
+            adapter.operator_action(a);
+            return true;
+        };
+        for (uint64_t now = 40; now < 1000 && flow.working(); ++now)
+            flow.advance(now, feedback(), true, pos, inject);
+        const auto at = [&](int row, int col, int length) {
+            const auto* cp = em34xx::ebcdic::CodePage::find("37");
+            std::string out;
+            for (int i = 0; i < length; ++i) {
+                const auto ch = host.e.cell(row, col + i).ch;
+                out += ch == 0 ? ' ' : char(cp->to_unicode(ch));
+            }
+            return out;
+        };
+        if (scenario == 2) {
+            CHECK(flow.status() == PasteStatus::Failed);
+            CHECK(chars == 0);
+            CHECK(at(5, 16, 10) == "          ");
+        } else {
+            CHECK(flow.status() == (scenario == 3 ? PasteStatus::Failed : PasteStatus::Complete));
+            CHECK(at(5, 16, 10) == (scenario < 2 ? "PASTETEST2" : "PASTET2   "));
+            CHECK(at(6, 16, 5) == "*TEST");
+            if (scenario == 0) {
+                CHECK(at(7, 16, 22) == "CLIPBOARD TEST LIBRARY");
+                CHECK(tabs == 0);
+                CHECK(exits == 0);
+            } else if (scenario != 3) {
+                CHECK(at(7, 16, 6) == "X     ");
+                CHECK(exits == 1); // final suffix cleared, cursor may wrap
+                CHECK(tabs == (scenario == 1 ? 0 : 1));
+            } else {
+                // A separator cannot wrap back to the first field.
+                CHECK(at(7, 16, 1) == "X");
+                CHECK(chars == 13);
+            }
+        }
+        CHECK(host.out.empty()); // no Enter or other host AID
     }
 }
 
