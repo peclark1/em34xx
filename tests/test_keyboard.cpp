@@ -572,9 +572,8 @@ TEST_CASE("clipboard paste: validate, queue, replace and cancel without Enter") 
     CHECK_FALSE(p.next().has_value());
 
     REQUIRE(p.start(std::wstring_view(L"ABC")));
-    CHECK_FALSE(p.start(std::string_view("X\nY")));
+    CHECK_FALSE(p.start(std::string_view("X\n^")));
     CHECK(p.empty());
-    CHECK_FALSE(p.start(std::string_view("a\tb")));
     CHECK_FALSE(p.start(std::string_view("ABC^DEF")));
     CHECK(p.empty());
     CHECK_FALSE(p.start(std::u16string_view(u"A\u00e9")));
@@ -856,5 +855,84 @@ TEST_CASE("queued paste is discarded when the outstanding stroke is rejected or 
         CHECK(flow.status() == PasteStatus::Failed);
         CHECK_FALSE(flow.working());
         CHECK(count == 1);
+    }
+}
+
+TEST_CASE("multiline clipboard normalizes CRLF and never queues Enter") {
+    ClipboardPaste q;
+    REQUIRE(q.start(std::u16string_view(u"A\r\nB\rC\n\nD\tE\r\n")));
+    CHECK(q.needs_navigation());
+    CHECK(q.needs_newline());
+    q.resolve_newlines(0x4c, false);
+    const PasteAction expected[] = {PasteAction::Character, PasteAction::NewLine,
+        PasteAction::Character, PasteAction::NewLine, PasteAction::Character,
+        PasteAction::NewLine, PasteAction::NewLine, PasteAction::Character,
+        PasteAction::Tab, PasteAction::Character};
+    for (auto action : expected) {
+        auto s = q.next();
+        REQUIRE(s);
+        CHECK(s->action == action);
+        CHECK(s->hid != 0xe4);
+        if (action == PasteAction::NewLine) CHECK(s->hid == 0x4c);
+        if (action == PasteAction::Tab) CHECK(s->hid == 0x2b);
+    }
+    CHECK(q.empty());
+    CHECK_FALSE(q.start(std::string_view("A\nB^")));
+    CHECK(q.empty());
+    REQUIRE(q.start(std::string_view("A\nB")));
+    PasteFlow flow;
+    CHECK_FALSE(flow.start(std::move(q), 0, PasteFeedback{}));
+    CHECK_FALSE(flow.working());
+}
+
+TEST_CASE("multiline clipboard resolves the physical New Line key for both keyboards") {
+    for (auto type : {KeyboardType::Terminal122, KeyboardType::Enhanced}) {
+        uint8_t id1 = 0, id2 = 0;
+        REQUIRE(keyboard_id_bytes(type, "us", id1, id2));
+        KeyboardInterface interface(12000000, type, id1, id2);
+        auto& k = interface.keyboard();
+        k.power_on();
+        drain(k);
+        uint32_t hid = 0;
+        bool shift = false;
+        REQUIRE(interface.paste_newline(hid, shift));
+        REQUIRE(interface.paste_key(hid, shift));
+        if (type == KeyboardType::Enhanced)
+            CHECK(drain(k) == Bytes{0x12, 0x5a, 0xf0, 0x12});
+        else
+            CHECK(drain(k) == Bytes{0x64});
+    }
+}
+
+TEST_CASE("navigation requires the correct accepted operator action") {
+    for (bool wrong : {false, true}) {
+        ClipboardPaste q;
+        REQUIRE(q.start(std::string_view("\tB")));
+        PasteFlow flow;
+        PasteFeedback f;
+        f.supported = f.online = f.modifiers_clear = true;
+        f.inhibited = false;
+        REQUIRE(flow.start(std::move(q), 0, f));
+        unsigned count = 0;
+        auto pos = [](uint32_t hid) -> uint8_t { return hid == 0x2b ? 0x0d : 0x32; };
+        auto inject = [&](PasteStroke) { ++count; return true; };
+        flow.advance(40, f, true, pos, inject);
+        REQUIRE(count == 1);
+        f.events++;
+        f.accepted = true;
+        f.position = 0x0d;
+        f.action = wrong ? PasteAction::Character : PasteAction::Tab;
+        flow.advance(41, f, true, pos, inject);
+        if (wrong) {
+            CHECK(flow.status() == PasteStatus::Failed);
+            CHECK(count == 1);
+        } else {
+            REQUIRE(count == 2);
+            f.events++;
+            f.position = 0x32;
+            f.action = PasteAction::Character;
+            flow.advance(42, f, true, pos, inject);
+            CHECK(flow.status() == PasteStatus::Complete);
+        }
     }
 }

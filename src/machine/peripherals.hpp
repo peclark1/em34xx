@@ -101,6 +101,10 @@ public:
     virtual void host_key(const HostKeyEvent& ev) = 0;
     // Type one US keyboard position with explicit Shift, bypassing host shortcuts.
     virtual bool paste_idle() const { return true; }
+    // Resolve the terminal's physical New Line key, not the host shortcut.
+    virtual bool paste_newline(uint32_t& hid, bool& shift) const {
+        (void)hid; (void)shift; return false;
+    }
     virtual uint8_t paste_position(uint32_t hid) const { (void)hid; return 0; }
     virtual bool paste_key(uint32_t hid, bool shift) {
         (void)hid;

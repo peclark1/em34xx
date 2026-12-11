@@ -57,6 +57,12 @@ public:
         return kbd_.scanning() && !kbd_.has_output() && !rx_full_ && !rx_active_ &&
                !tx_done_ && !tx_loaded_ && !tx_left_;
     }
+    bool paste_newline(uint32_t& hid, bool& shift) const override {
+        const bool enhanced = kbd_.type() == KeyboardType::Enhanced;
+        hid = enhanced ? 0x28 : 0x4c;  // Shift+Field Exit or dedicated New Line
+        shift = enhanced;
+        return true;
+    }
     uint8_t paste_position(uint32_t hid) const override { return Set3Keyboard::hid_to_set3(kbd_.type(), hid); }
     bool terminal_key(const std::string& function, bool pressed) override {
         return kbd_.terminal_key(function, pressed);

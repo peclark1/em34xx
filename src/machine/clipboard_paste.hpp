@@ -14,13 +14,14 @@ namespace em34xx {
 
 constexpr int kClipboardPasteIntervalMs = 40;
 constexpr std::size_t kClipboardPasteMaxChars = 4096;
-constexpr char kClipboardPasteError[] = "Paste needs a single line of up to 4096 supported printable ASCII characters. The caret (^) is not supported by the current US keyboard mapping.";
+constexpr char kClipboardPasteError[] = "Paste accepts up to 4096 supported ASCII characters; embedded line breaks and tabs require a single TN5250 display. The caret (^) is not supported by the current US keyboard mapping.";
 constexpr char kClipboardPasteStopped[] =
-    "Paste stopped: input was not ready or a character could not be confirmed. Some text may already have been typed. Check the field before retrying.";
+    "Paste stopped: input was not ready or a keystroke could not be confirmed. Some text may already have been typed. Check the field before retrying.";
 
 struct PasteStroke {
     uint32_t hid = 0;
     bool shift = false;
+    PasteAction action = PasteAction::Character;
 };
 
 // US keyboard positions; no terminal function keys or control characters.
@@ -44,7 +45,7 @@ constexpr PasteStroke paste_stroke(unsigned c) {
     return i != std::string_view::npos ? PasteStroke{keys[i], true} : PasteStroke{};
 }
 
-// Validated character queue. The machine owns scheduling; frontends retain
+// Validated character and navigation queue. The machine owns scheduling; frontends retain
 // focus checks and status notifications.
 class ClipboardPaste {
 public:
@@ -54,13 +55,42 @@ public:
         while (!text.empty() && (text.back() == '\r' || text.back() == '\n'))
             text.remove_suffix(1);
         if (text.size() > kClipboardPasteMaxChars) return false;
-        for (Char c : text)
-            if (!paste_stroke(static_cast<unsigned>(c)).hid) return false;
-        for (Char c : text)
-            pending_.push_back(paste_stroke(static_cast<unsigned>(c)));
+        // Validate the entire request before emitting any strokes. CRLF is
+        // one New Line; lone CR and LF are also accepted. Trailing line
+        // endings retain the original single-line paste behavior.
+        std::deque<PasteStroke> parsed;
+        for (size_t i = 0; i < text.size(); ++i) {
+            const auto c = static_cast<unsigned>(text[i]);
+            if (c == '\r' || c == '\n') {
+                if (c == '\r' && i + 1 < text.size() && text[i + 1] == '\n') ++i;
+                parsed.push_back({0, false, PasteAction::NewLine});
+            } else if (c == '\t') {
+                parsed.push_back({0x2b, false, PasteAction::Tab});
+            } else {
+                const auto stroke = paste_stroke(c);
+                if (!stroke.hid) return false;
+                parsed.push_back(stroke);
+            }
+        }
+        pending_ = std::move(parsed);
         return true;
     }
 
+    bool needs_navigation() const {
+        for (const auto& s : pending_)
+            if (s.action != PasteAction::Character) return true;
+        return false;
+    }
+    bool needs_newline() const {
+        for (const auto& s : pending_)
+            if (s.action == PasteAction::NewLine) return true;
+        return false;
+    }
+    // Machine resolves the physical key using the actual keyboard model.
+    void resolve_newlines(uint32_t hid, bool shift) {
+        for (auto& s : pending_)
+            if (s.action == PasteAction::NewLine) { s.hid = hid; s.shift = shift; }
+    }
     bool empty() const { return pending_.empty(); }
     void cancel() { pending_.clear(); }
     std::optional<PasteStroke> next() {
@@ -85,6 +115,7 @@ public:
     static constexpr uint64_t kInitialQuietMs = 40;
 
     bool start(ClipboardPaste queue, uint64_t now, const PasteFeedback& feedback) {
+        if (queue.needs_navigation() && !feedback.supported) return false;
         if (waiting_) {
             // Replace the remaining queue, but never discard the outstanding
             // stroke's acknowledgment or move the request to another session.
@@ -135,7 +166,8 @@ public:
         if (waiting_) {
             if (f.events != baseline_) {
                 if (f.events != baseline_ + 1 || !f.accepted ||
-                    f.position != expected_position_ || f.shift != expected_shift_) {
+                    f.position != expected_position_ || f.shift != expected_shift_ ||
+                    f.action != expected_action_) {
                     abort();
                     return;
                 }
@@ -184,6 +216,7 @@ public:
         if (adaptive_) {
             expected_position_ = position(stroke->hid);
             expected_shift_ = stroke->shift;
+            expected_action_ = stroke->action;
             if (!expected_position_) { abort(); return; }
         }
         if (!inject(*stroke)) { abort(); return; }
@@ -205,6 +238,7 @@ private:
     uint64_t session_ = 0, baseline_ = 0, due_ = 0, deadline_ = 0;
     uint8_t expected_position_ = 0;
     bool expected_shift_ = false;
+    PasteAction expected_action_ = PasteAction::Character;
 };
 
 } // namespace em34xx

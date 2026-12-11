@@ -197,6 +197,13 @@ uint64_t Machine::paste_time_ms() const {
 
 bool Machine::start_paste(ClipboardPaste queue) {
     const auto feedback = line_host_->paste_feedback();
+    if (queue.needs_navigation() && (!feedback.supported || !feedback.online)) return false;
+    if (queue.needs_newline()) {
+        uint32_t hid = 0;
+        bool shift = false;
+        if (!keyboard_ || !keyboard_->paste_newline(hid, shift)) return false;
+        queue.resolve_newlines(hid, shift);
+    }
     if (!paste_flow_.start(std::move(queue), paste_time_ms(), feedback)) return false;
     LOG_DEBUG("paste", "paste started: %s", feedback.supported ? "adaptive" : "timed fallback");
     return true;

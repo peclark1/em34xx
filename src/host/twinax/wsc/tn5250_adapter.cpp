@@ -40,8 +40,10 @@ void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
     paste_feedback_.position = a.position;
     paste_feedback_.shift = a.shift;
     paste_feedback_.accepted = false;
+    paste_feedback_.action = PasteAction::Other;
     switch (a.kind) {
     case K::Character: {
+        paste_feedback_.action = PasteAction::Character;
         const auto result = session_.key_data(a.ebcdic);
         paste_feedback_.accepted = result == tn5250::KeyResult::Accepted && !a.alt;
         return;
@@ -86,7 +88,16 @@ void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
     case KeyFunction::Hex: k = Key::Hex; break;
     default: return;   // Record/Play, Test, Set CP: not modelled by the engine
     }
-    session_.key_function(k);
+    const int before = session_.cursor_row() * session_.cols() + session_.cursor_col();
+    const auto result = session_.key_function(k);
+    if (k == Key::NewLine || k == Key::FieldAdvance) {
+        paste_feedback_.action = k == Key::NewLine ? PasteAction::NewLine : PasteAction::Tab;
+        const int after = session_.cursor_row() * session_.cols() + session_.cursor_col();
+        // Never continue a clipboard queue after wrapping to an earlier
+        // field, staying in place, an error, or a host input lock.
+        paste_feedback_.accepted = result == tn5250::KeyResult::Accepted && !a.alt &&
+            after > before && !session_.indicators().input_inhibited;
+    }
 }
 
 } // namespace wsc
