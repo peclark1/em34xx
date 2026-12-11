@@ -364,8 +364,12 @@ are rejected. Trailing CR and LF characters are discarded as before.
 On a single TN5250 display session, multiline text without tabs defaults
 to **column-aligned block paste**: each line starts at the original
 cursor column on the next screen row. Confirmed physical cursor keys
-perform the movement. Tab-separated text selects field navigation:
-Tab sends Field Advance and embedded line breaks send New Line.
+perform the movement. A single line of tab-separated text selects
+field navigation. Edit > Paste Fields (also in the context menu) explicitly
+selects native field navigation: Tab sends Field Advance and embedded
+line breaks send New Line. Ordinary Paste refuses mixed tabs and embedded
+line breaks rather than guessing whether they are source indentation or
+form navigation. Convert source tabs to spaces before block paste.
 These are terminal navigation keys, not literal data, and never synthesize
 Enter. Other control characters, non-ASCII text and caret (`^`) reject the
 entire paste. Turn terminal Caps Lock off before pasting.

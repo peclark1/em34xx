@@ -337,12 +337,12 @@ public:
         return ok;
     }
 
-    bool paste_text(const QString& text) {
+    bool paste_text(const QString& text, PasteMode mode = PasteMode::Auto) {
         selection_.clear();
         update();
         cancel_paste();
         ClipboardPaste queue;
-        if (!queue.start(std::u16string_view(text.toStdU16String()))) return false;
+        if (!queue.start(std::u16string_view(text.toStdU16String()), mode)) return false;
         if (queue.empty()) return true;
         if (!emu_.with_machine([&](Machine& m) { return m.start_paste(std::move(queue)); })) {
             if (paste_stopped) paste_stopped();
@@ -833,13 +833,17 @@ void MainWindow::build_menus() {
             statusBar()->showMessage(QString::fromLatin1(kClipboardPasteError), 5000);
     }, cs(Qt::Key_V));
     paste->setAutoRepeat(false);
+    QAction* paste_fields = add_action(edit, QStringLiteral("Paste Fields"), [this] {
+        if (!screen_->paste_text(QApplication::clipboard()->text(), PasteMode::Field))
+            statusBar()->showMessage(QString::fromLatin1(kClipboardPasteError), 5000);
+    });
 
     // A right click does not move the selection. Use temporary menu items
     // without registered shortcuts, then trigger the existing Edit action
     // after the popup has closed and the terminal has its focus back.
     screen_->setContextMenuPolicy(Qt::CustomContextMenu);
     QObject::connect(screen_, &QWidget::customContextMenuRequested, this,
-                     [this, copy, paste, copy_screen, select_all](const QPoint& pos) {
+                     [this, copy, paste, paste_fields, copy_screen, select_all](const QPoint& pos) {
         screen_->release_keys();
         QMenu popup;
         auto item = [&](QAction* source) {
@@ -850,6 +854,7 @@ void MainWindow::build_menus() {
         };
         QAction* c = item(copy);
         QAction* p = item(paste);
+        QAction* pf = item(paste_fields);
         popup.addSeparator();
         QAction* s = item(copy_screen);
         QAction* all = item(select_all);
@@ -858,6 +863,7 @@ void MainWindow::build_menus() {
         if (!chosen) return;
         if (chosen == c) copy->trigger();
         else if (chosen == p) paste->trigger();
+        else if (chosen == pf) paste_fields->trigger();
         else if (chosen == s) copy_screen->trigger();
         else if (chosen == all) select_all->trigger();
     });

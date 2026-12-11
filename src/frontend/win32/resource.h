@@ -36,6 +36,7 @@
 #define ID_EDIT_COPY            1014
 #define ID_EDIT_COPY_SCREEN     1015
 #define ID_EDIT_SELECT_ALL      1016
+#define ID_EDIT_PASTE_FIELDS    1017
 #define ID_VIEW_ZOOM_100        1020
 #define ID_VIEW_ZOOM_150        1021
 #define ID_VIEW_ZOOM_200        1022

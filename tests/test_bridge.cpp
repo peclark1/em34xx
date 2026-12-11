@@ -666,6 +666,91 @@ TEST_CASE("tn5250 bridge: multiline navigation is confirmed without submitting a
     }
 }
 
+TEST_CASE("tn5250 bridge: block paste preserves source columns on a two-field-per-row screen") {
+    for (bool enhanced : {false, true}) {
+        TwinaxConfig tw;
+        tw.host = TwinaxHostKind::Tn5250;
+        TelnetConfig tn;
+        tn.host = "ibmi.example";
+        auto server = std::make_shared<ServerScript>();
+        server->push(negotiation());
+        // Three rows of editable command and source fields with an
+        // attribute gap. Source starts at zero-based column 9.
+        Bytes panel{0x04, 0x40, 0x04, 0x11, 0x00, 0x08};
+        for (uint8_t r : {6, 7, 8}) {
+            const Bytes fields{0x11, r, 0x01, 0x1d, 0x40, 0x20, 0x24, 0, 6,
+                               0x11, r, 0x09, 0x1d, 0x40, 0x20, 0x24, 0, 30};
+            panel.insert(panel.end(), fields.begin(), fields.end());
+        }
+        const Bytes tail{0x13, 0x06, 0x0a, 0x04, 0x52, 0, 0};
+        panel.insert(panel.end(), tail.begin(), tail.end());
+        server->push(framed_record(panel));
+        BridgeOptions opt;
+        opt.transport = [&](const StationConfig&, std::string&) -> std::unique_ptr<em34xx::telnet::Transport> {
+            return std::make_unique<ScriptTransport>(server);
+        };
+        std::string err;
+        auto host = make_tn5250_bridge(tw, tn, opt, err);
+        REQUIRE(host);
+        Bench b(*host);
+        FakeStationOptions ko;
+        ko.keyboard_id = enhanced ? 0x82 : 0x02;
+        FakeStation f(0, ko);
+        b.plug(f);
+        REQUIRE(b.run_until([&] {
+            const auto feedback = host->paste_feedback();
+            return feedback.online && !feedback.inhibited &&
+                feedback.cursor == 5 * 80 + 9 && feedback.field_start == feedback.cursor &&
+                f.cursor() == 5u * 80 + 9;
+        }));
+        ClipboardPaste q;
+        REQUIRE(q.start(std::string_view("a\n b\nc")));
+        REQUIRE(q.block());
+        PasteFlow flow;
+        REQUIRE(flow.start(std::move(q), b.t / 1'000'000, host->paste_feedback()));
+        auto pos = [](uint32_t hid) -> uint8_t {
+            switch (hid) {
+            case 0x04: return 0x1c; // a
+            case 0x05: return 0x32; // b
+            case 0x06: return 0x21; // c
+            case 0x2c: return 0x29; // space
+            case 0x50: return 0x61; // left
+            case 0x4f: return 0x6a; // right
+            case 0x51: return 0x60; // down
+            default: return 0;
+            }
+        };
+        auto inject = [&](PasteStroke s) {
+            if (s.shift || !pos(s.hid)) return false;
+            if (enhanced) { f.press(pos(s.hid)); return true; }
+            switch (s.hid) {
+            case 0x04: f.press(0x11); break;
+            case 0x05: f.press(0x05); break;
+            case 0x06: f.press(0x03); break;
+            case 0x2c: f.press(0x0f); break;
+            case 0x50: f.press(0x72); break;
+            case 0x4f: f.press(0x73); break;
+            case 0x51: f.press(0x70); break;
+            default: return false;
+            }
+            return true;
+        };
+        REQUIRE(b.run_until([&] {
+            flow.advance(b.t / 1'000'000, host->paste_feedback(), true, pos, inject);
+            return !flow.working();
+        }));
+        CHECK(flow.status() == PasteStatus::Complete);
+        REQUIRE(b.run_until([&] { return f.cell(7, 9) == 0xc3; }));
+        CHECK(f.cell(5, 9) == 0xc1);
+        CHECK(f.cell(6, 9) == 0x40);
+        CHECK(f.cell(6, 10) == 0xc2);
+        for (unsigned r = 5; r <= 7; ++r)
+            for (unsigned col = 1; col <= 6; ++col)
+                CHECK(f.cell(r, col) == 0x00);
+        CHECK(client_records(server->sent()).empty());
+    }
+}
+
 TEST_CASE("tn5250 bridge: the first paint of a long run arrives whole by Activate Write") {
     TwinaxConfig tw;
     tw.host = TwinaxHostKind::Tn5250;

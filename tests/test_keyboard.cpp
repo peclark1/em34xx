@@ -860,7 +860,7 @@ TEST_CASE("queued paste is discarded when the outstanding stroke is rejected or 
 
 TEST_CASE("multiline clipboard normalizes CRLF and never queues Enter") {
     ClipboardPaste q;
-    REQUIRE(q.start(std::u16string_view(u"A\r\nB\rC\n\nD\tE\r\n")));
+    REQUIRE(q.start(std::u16string_view(u"A\r\nB\rC\n\nD\tE\r\n"), PasteMode::Field));
     CHECK(q.needs_navigation());
     CHECK(q.needs_newline());
     q.resolve_newlines(0x4c, false);
@@ -1017,7 +1017,11 @@ TEST_CASE("field mode remains explicit and tabs retain field navigation") {
     ClipboardPaste q;
     REQUIRE(q.start(std::string_view("A\nB"), PasteMode::Field));
     CHECK_FALSE(q.block());
-    REQUIRE(q.start(std::string_view("A\tB\nC")));
+    CHECK_FALSE(q.start(std::string_view("A\tB\nC")));
+    CHECK(q.empty());
+    REQUIRE(q.start(std::string_view("A\tB\nC"), PasteMode::Field));
+    CHECK_FALSE(q.block());
+    REQUIRE(q.start(std::string_view("A\tB")));
     CHECK_FALSE(q.block());
     REQUIRE(q.start(std::string_view("A\nB")));
     CHECK(q.block());

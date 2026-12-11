@@ -274,7 +274,7 @@ private:
 
     void key(UINT msg, WPARAM wp, LPARAM lp);
     void release_keys();
-    void paste_clipboard();
+    void paste_clipboard(PasteMode mode = PasteMode::Auto);
     void copy_screen(bool entire);
     void select_all_text();
     ScreenArea selection_area() const;
@@ -923,14 +923,14 @@ void Win32Frontend::copy_screen(bool entire) {
     if (!ok) { GlobalFree(data); error_box(h, "Cannot copy screen text."); }
 }
 
-void Win32Frontend::paste_clipboard() {
+void Win32Frontend::paste_clipboard(PasteMode mode) {
     clear_selection();
     release_keys();
     HWND h = hwnd_.load();
     const auto text = clipboard_text(h);
     if (!text) return;
     ClipboardPaste queue;
-    if (!queue.start(std::wstring_view(*text))) {
+    if (!queue.start(std::wstring_view(*text), mode)) {
         error_box(h, kClipboardPasteError);
         return;
     }
@@ -1622,6 +1622,7 @@ void Win32Frontend::command(int id) {
     case ID_EDIT_COPY_SCREEN: copy_screen(true); break;
     case ID_EDIT_SELECT_ALL: select_all_text(); break;
     case ID_EDIT_PASTE: paste_clipboard(); break;
+    case ID_EDIT_PASTE_FIELDS: paste_clipboard(PasteMode::Field); break;
     case ID_EDIT_KEYMAP: edit_keymap(); break;
     case ID_EDIT_SETTINGS: edit_settings(); break;
     case ID_VIEW_ZOOM_100:
@@ -1809,6 +1810,7 @@ LRESULT Win32Frontend::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!popup) return 0;
         AppendMenuW(popup, MF_STRING, ID_EDIT_COPY, L"&Copy\tCtrl+Shift+C");
         AppendMenuW(popup, MF_STRING, ID_EDIT_PASTE, L"&Paste\tCtrl+Shift+V");
+        AppendMenuW(popup, MF_STRING, ID_EDIT_PASTE_FIELDS, L"Paste Fields");
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup, MF_STRING, ID_EDIT_COPY_SCREEN, L"Copy &Screen");
         AppendMenuW(popup, MF_STRING, ID_EDIT_SELECT_ALL, L"Select &All\tCtrl+Shift+A");

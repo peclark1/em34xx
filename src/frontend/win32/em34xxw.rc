@@ -44,6 +44,7 @@ BEGIN
         MENUITEM "Copy &Screen",                        ID_EDIT_COPY_SCREEN
         MENUITEM "Select &All\tCtrl+Shift+A",             ID_EDIT_SELECT_ALL
         MENUITEM "&Paste\tCtrl+Shift+V",                 ID_EDIT_PASTE
+        MENUITEM "Paste Fields",                         ID_EDIT_PASTE_FIELDS
         MENUITEM SEPARATOR
         MENUITEM "&Connection Settings...\tCtrl+Shift+E", ID_EDIT_CONNECTION
         MENUITEM SEPARATOR

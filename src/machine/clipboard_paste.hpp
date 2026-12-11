@@ -14,7 +14,7 @@ namespace em34xx {
 
 constexpr int kClipboardPasteIntervalMs = 40;
 constexpr std::size_t kClipboardPasteMaxChars = 4096;
-constexpr char kClipboardPasteError[] = "Paste accepts up to 4096 supported ASCII characters; embedded line breaks and tabs require a single TN5250 display. The caret (^) is not supported by the current US keyboard mapping.";
+constexpr char kClipboardPasteError[] = "Paste accepts up to 4096 supported ASCII characters; embedded line breaks and tabs require a single TN5250 display. Use Paste Fields for text containing both tabs and line breaks. Caret (^) is unsupported.";
 constexpr char kClipboardPasteStopped[] =
     "Paste stopped: input was not ready or a keystroke could not be confirmed. Some text may already have been typed. Check the field before retrying.";
 
@@ -74,12 +74,16 @@ public:
                 parsed.push_back(stroke);
             }
         }
+        bool newline = false, tab = false;
+        for (const auto& s : parsed) {
+            newline = newline || s.action == PasteAction::NewLine;
+            tab = tab || s.action == PasteAction::Tab;
+        }
+        // Mixed tabs/newlines might be indented source. Never silently
+        // route it into line-command fields; require explicit Paste Fields.
+        if (mode == PasteMode::Auto && newline && tab) return false;
+        block_ = mode == PasteMode::Auto && newline;
         pending_ = std::move(parsed);
-        // Tabs explicitly request field navigation. Newlines without tabs
-        // default to column-aligned block paste; Field mode is opt-in.
-        block_ = mode == PasteMode::Auto && needs_newline();
-        for (const auto& s : pending_)
-            if (s.action == PasteAction::Tab) block_ = false;
         return true;
     }
 
