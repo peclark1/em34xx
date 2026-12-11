@@ -594,6 +594,78 @@ TEST_CASE("tn5250 bridge: adaptive paste confirms repeated characters through ac
     CHECK(host->paste_feedback().accepted);
 }
 
+TEST_CASE("tn5250 bridge: multiline navigation is confirmed without submitting an AID") {
+    for (bool enhanced : {false, true}) {
+        for (bool tab : {false, true}) {
+            TwinaxConfig tw;
+            tw.host = TwinaxHostKind::Tn5250;
+            TelnetConfig tn;
+            tn.host = "ibmi.example";
+            auto server = std::make_shared<ServerScript>();
+            server->push(negotiation());
+            server->push(framed_record(tn5250_test::signon_stream()));
+            BridgeOptions opt;
+            opt.transport = [&](const StationConfig&, std::string&) -> std::unique_ptr<em34xx::telnet::Transport> {
+                return std::make_unique<ScriptTransport>(server);
+            };
+            std::string err;
+            auto host = make_tn5250_bridge(tw, tn, opt, err);
+            REQUIRE(host);
+            Bench b(*host);
+            FakeStationOptions ko;
+            ko.keyboard_id = enhanced ? 0x82 : 0x02;
+            FakeStation f(0, ko);
+            b.plug(f);
+            REQUIRE(b.run_until([&] { return row_text(f, 0, 35, 7) == "Sign On"; }));
+            REQUIRE(b.run_until([&] { return (f.indicators() & 0x02) == 0 && f.cursor() == 5u * 80 + 52; }));
+
+            ClipboardPaste q;
+            REQUIRE(q.start(std::string_view(tab ? "a\tb" : "a\r\nb")));
+            q.resolve_newlines(enhanced ? 0x28 : 0x4c, enhanced);
+            PasteFlow flow;
+            REQUIRE(flow.start(std::move(q), b.t / 1'000'000, host->paste_feedback()));
+            auto pos = [](uint32_t hid) -> uint8_t {
+                switch (hid) {
+                case 0x04: return 0x1c;
+                case 0x05: return 0x32;
+                case 0x28: return 0x5a;
+                case 0x4c: return 0x64;
+                case 0x2b: return 0x0d;
+                default: return 0;
+                }
+            };
+            unsigned injected = 0;
+            auto inject = [&](PasteStroke s) {
+                ++injected;
+                // Simulate the original firmware's cable codes. The live
+                // terminal ROM still needs separate validation.
+                if (s.shift) f.press(enhanced ? 0x12 : 0x57);
+                switch (s.action) {
+                case PasteAction::Character:
+                    f.press(enhanced ? pos(s.hid) : (s.hid == 0x04 ? 0x11 : 0x05));
+                    break;
+                case PasteAction::NewLine: f.press(enhanced ? 0x5a : 0x0c); break;
+                case PasteAction::Tab: f.press(enhanced ? 0x0d : 0x20); break;
+                default: return false;
+                }
+                if (s.shift) f.press(enhanced ? 0x92 : 0xd7);
+                return true;
+            };
+            REQUIRE(b.run_until([&] {
+                flow.advance(b.t / 1'000'000, host->paste_feedback(), true, pos, inject);
+                return !flow.working();
+            }));
+            CHECK(flow.status() == PasteStatus::Complete);
+            CHECK(injected == 3);
+            REQUIRE(b.run_until([&] { return f.cursor() == 6u * 80 + 53; }));
+            CHECK(f.cell(5, 52) == 0xc1); // user field is monocase
+            CHECK(f.cell(6, 52) == 0x00); // password is nondisplay
+            CHECK(client_records(server->sent()).empty());
+
+        }
+    }
+}
+
 TEST_CASE("tn5250 bridge: the first paint of a long run arrives whole by Activate Write") {
     TwinaxConfig tw;
     tw.host = TwinaxHostKind::Tn5250;
