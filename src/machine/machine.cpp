@@ -198,7 +198,7 @@ uint64_t Machine::paste_time_ms() const {
 bool Machine::start_paste(ClipboardPaste queue) {
     const auto feedback = line_host_->paste_feedback();
     if (queue.needs_navigation() && (!feedback.supported || !feedback.online)) return false;
-    if (queue.needs_newline()) {
+    if (queue.needs_newline() && !queue.block()) {
         uint32_t hid = 0;
         bool shift = false;
         if (!keyboard_ || !keyboard_->paste_newline(hid, shift)) return false;

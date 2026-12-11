@@ -620,7 +620,7 @@ TEST_CASE("tn5250 bridge: multiline navigation is confirmed without submitting a
             REQUIRE(b.run_until([&] { return (f.indicators() & 0x02) == 0 && f.cursor() == 5u * 80 + 52; }));
 
             ClipboardPaste q;
-            REQUIRE(q.start(std::string_view(tab ? "a\tb" : "a\r\nb")));
+            REQUIRE(q.start(std::string_view(tab ? "a\tb" : "a\r\nb"), PasteMode::Field));
             q.resolve_newlines(enhanced ? 0x28 : 0x4c, enhanced);
             PasteFlow flow;
             REQUIRE(flow.start(std::move(q), b.t / 1'000'000, host->paste_feedback()));

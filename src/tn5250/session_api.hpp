@@ -273,6 +273,13 @@ public:
     virtual Indicators indicators() const = 0;
     // Bumped on every change to cells, cursor, size or indicators.
     virtual uint64_t generation() const = 0;
+    // Host records are distinct from local cursor/data changes.
+    virtual uint64_t host_epoch() const { return 0; }
+    // Bounds of a safe visible overwrite field at the current cursor.
+    // No data is exposed; unsupported sessions return false.
+    virtual bool paste_input_span(int& start, int& end) const {
+        (void)start; (void)end; return false;
+    }
     // Region changed since the last call (cells only; a size change marks
     // the whole screen). Clears the accumulated region.
     virtual Rect take_dirty() = 0;

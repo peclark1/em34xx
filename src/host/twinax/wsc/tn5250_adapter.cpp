@@ -90,7 +90,13 @@ void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
     }
     const int before = session_.cursor_row() * session_.cols() + session_.cursor_col();
     const auto result = session_.key_function(k);
-    if (k == Key::NewLine || k == Key::FieldAdvance) {
+    if (k == Key::CursorLeft || k == Key::CursorRight || k == Key::CursorDown) {
+        paste_feedback_.action = k == Key::CursorLeft ? PasteAction::Left :
+            k == Key::CursorRight ? PasteAction::Right : PasteAction::Down;
+        const int after = session_.cursor_row() * session_.cols() + session_.cursor_col();
+        paste_feedback_.accepted = result == tn5250::KeyResult::Accepted && !a.alt &&
+            after != before && !session_.indicators().input_inhibited;
+    } else if (k == Key::NewLine || k == Key::FieldAdvance) {
         paste_feedback_.action = k == Key::NewLine ? PasteAction::NewLine : PasteAction::Tab;
         const int after = session_.cursor_row() * session_.cols() + session_.cursor_col();
         // Never continue a clipboard queue after wrapping to an earlier

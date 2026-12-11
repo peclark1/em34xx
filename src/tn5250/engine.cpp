@@ -375,6 +375,7 @@ void Engine::send_negative(uint32_t sense) {
 }
 
 void Engine::receive(const Record& rec) {
+    ++host_epoch_;
     switch (rec.opcode) {
     case kOpMessageOn:
         if (!message_waiting_) { message_waiting_ = true; changed(); }
@@ -1581,6 +1582,20 @@ bool Engine::national_letter(uint8_t c) const {
     if (!opt_.codepage) return false;
     const char32_t u = opt_.codepage->to_unicode(c);
     return is_national_lower(u) || is_national_lower(u + 0x20);
+}
+
+bool Engine::paste_input_span(int& start, int& end) const {
+    const int fi = field_index_at(cursor_);
+    if (fi < 0 || insert_ || hex_ || fer_wait_) return false;
+    const Field& f = fields_[size_t(fi)];
+    // Exclude hidden, bypass and I/O fields and any field which could
+    // send an AID simply by being filled. Block paste is not submission.
+    if (f.bypass() || attr_nondisplay(f.attr) || f.shift() == 6 ||
+        f.auto_enter() || f.fcw(0x85) == 0x01 ||
+        cursor_ > f.last_enterable()) return false;
+    start = f.start;
+    end = f.last_enterable() + 1;
+    return true;
 }
 
 bool Engine::input_capable(int addr) const {

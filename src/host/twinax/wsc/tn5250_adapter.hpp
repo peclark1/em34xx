@@ -26,6 +26,10 @@ public:
     PasteFeedback paste_feedback() const {
         PasteFeedback f = paste_feedback_;
         f.inhibited = session_.indicators().input_inhibited;
+        f.rows = session_.rows(); f.cols = session_.cols();
+        f.cursor = session_.cursor_row() * f.cols + session_.cursor_col();
+        f.host_epoch = session_.host_epoch();
+        session_.paste_input_span(f.field_start, f.field_end);
         return f;
     }
     const StationIdentity& identity() const { return identity_; }

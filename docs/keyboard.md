@@ -361,17 +361,25 @@ fields. The shortcut is local to the application.
 Paste accepts up to 4096 characters for the US terminal keyboard layout.
 The actual emulated keyboard ID must identify a US keyboard; other layouts
 are rejected. Trailing CR and LF characters are discarded as before.
-On a single TN5250 display session, embedded CRLF, CR or LF sends the
-terminal's New Line function (one per line break); Tab sends Field Advance.
+On a single TN5250 display session, multiline text without tabs defaults
+to **column-aligned block paste**: each line starts at the original
+cursor column on the next screen row. Confirmed physical cursor keys
+perform the movement. Tab-separated text selects field navigation:
+Tab sends Field Advance and embedded line breaks send New Line.
 These are terminal navigation keys, not literal data, and never synthesize
 Enter. Other control characters, non-ASCII text and caret (`^`) reject the
 entire paste. Turn terminal Caps Lock off before pasting.
 
-New Line follows the host's input-field layout, not a rectangular text
-grid. Start in the intended field; the navigation queue stops if the cursor
-does not advance or wraps backward, or if the controller rejects a stroke.
-Applications with automatic field advance or auto-enter can still react to
-ordinary typing as before. This does not insert SEU source rows, scroll
+Block paste checks the controller's actual field boundaries before typing
+each line. Lines must fit in one visible input field and one screen row;
+subsequent fields must have the same starting column or be the same
+multi-row field. Hidden, bypass, auto-enter and forward-edge-trigger fields
+are not block targets. Cursor movement must reach the requested position;
+unexpected movement, host records or input inhibition stop the queue.
+Earlier lines can remain typed after a later line fails. Start with Insert
+and Caps Lock off. Field navigation follows the native input-field layout;
+ordinary single-line and field paste can still trigger host-defined automatic
+field advance or auto-enter. This does not insert SEU source rows, scroll
 pages or submit a list of commands. Multi-line and tab paste are refused
 when adaptive TN5250 feedback is unavailable, including raw links,
 multiple displays and 3270. Single-line paste retains its existing fallback.

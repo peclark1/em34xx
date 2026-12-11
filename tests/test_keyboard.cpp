@@ -936,3 +936,89 @@ TEST_CASE("navigation requires the correct accepted operator action") {
         }
     }
 }
+
+TEST_CASE("block clipboard keeps the starting column and leaves line commands untouched") {
+    ClipboardPaste q;
+    REQUIRE(q.start(std::string_view("aa\r\n b\n\nc")));
+    REQUIRE(q.block());
+    PasteFlow flow;
+    PasteFeedback f;
+    f.supported = f.online = f.modifiers_clear = true;
+    f.inhibited = false;
+    f.rows = 5; f.cols = 20; f.cursor = 5;
+    auto field = [&] {
+        const int row = f.cursor / f.cols, col = f.cursor % f.cols;
+        f.field_start = col >= 5 && col < 18 ? row * f.cols + 5 : -1;
+        f.field_end = f.field_start < 0 ? -1 : row * f.cols + 18;
+    };
+    field();
+    REQUIRE(flow.start(std::move(q), 0, f));
+    std::vector<int> written;
+    auto pos = [](uint32_t hid) { return uint8_t(hid); };
+    auto inject = [&](PasteStroke s) {
+        f.events++;
+        f.position = uint8_t(s.hid);
+        f.shift = s.shift;
+        f.action = s.action;
+        f.accepted = true;
+        switch (s.action) {
+        case PasteAction::Character: written.push_back(f.cursor++); break;
+        case PasteAction::Left: --f.cursor; break;
+        case PasteAction::Right: ++f.cursor; break;
+        case PasteAction::Down: f.cursor += f.cols; break;
+        default: return false;
+        }
+        field();
+        return true;
+    };
+    // Feedback is sampled by value, as in Machine::tick_paste.
+    for (uint64_t now = 40; now < 200 && flow.working(); ++now) {
+        const auto snapshot = f;
+        flow.advance(now, snapshot, true, pos, inject);
+    }
+    CHECK(flow.status() == PasteStatus::Complete);
+    CHECK(written == std::vector<int>{5, 6, 25, 26, 65});
+}
+
+TEST_CASE("block paste rejects field overflow and stops on a new host record") {
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        ClipboardPaste q;
+        REQUIRE(q.start(std::string_view("abc\nx")));
+        PasteFlow flow;
+        PasteFeedback f;
+        f.supported = f.online = f.modifiers_clear = true;
+        f.inhibited = false;
+        f.rows = 2; f.cols = 20; f.cursor = 5;
+        f.field_start = 5; f.field_end = scenario == 0 ? 7 : 15;
+        REQUIRE(flow.start(std::move(q), 0, f));
+        unsigned count = 0;
+        auto pos = [](uint32_t hid) { return uint8_t(hid); };
+        auto inject = [&](PasteStroke s) {
+            ++count;
+            f.events++; f.position = uint8_t(s.hid); f.shift = s.shift;
+            f.action = s.action; f.accepted = true; ++f.cursor;
+            return true;
+        };
+        auto snapshot = f;
+        flow.advance(40, snapshot, true, pos, inject);
+        if (scenario != 0) {
+            REQUIRE(count == 1);
+            if (scenario == 1) ++f.host_epoch;
+            else f.cursor = 0; // unexpected auto-advance
+            snapshot = f;
+            flow.advance(41, snapshot, true, pos, inject);
+        }
+        CHECK(flow.status() == PasteStatus::Failed);
+        CHECK(count == (scenario == 0 ? 0 : 1));
+    }
+}
+
+TEST_CASE("field mode remains explicit and tabs retain field navigation") {
+    ClipboardPaste q;
+    REQUIRE(q.start(std::string_view("A\nB"), PasteMode::Field));
+    CHECK_FALSE(q.block());
+    REQUIRE(q.start(std::string_view("A\tB\nC")));
+    CHECK_FALSE(q.block());
+    REQUIRE(q.start(std::string_view("A\nB")));
+    CHECK(q.block());
+}

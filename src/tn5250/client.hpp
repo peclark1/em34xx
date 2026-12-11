@@ -64,6 +64,10 @@ public:
     int cursor_col() const override { return engine_.cursor_col(); }
     Indicators indicators() const override { return engine_.indicators(); }
     uint64_t generation() const override { return engine_.generation(); }
+    uint64_t host_epoch() const override { return engine_.host_epoch(); }
+    bool paste_input_span(int& start, int& end) const override {
+        return engine_.paste_input_span(start, end);
+    }
     Rect take_dirty() override { return engine_.take_dirty(); }
     unsigned take_alarms() override { return engine_.take_alarms(); }
     void snapshot(ScreenSnapshot& out) const override { engine_.snapshot(out); }
