@@ -101,6 +101,9 @@ PasteFeedback DisplayStationPort::paste_feedback() const {
     f.supported = true;
     f.online = online_ && connected() && link_.state() == StationState::Online;
     f.modifiers_clear = link_.paste_modifiers_clear();
+    const auto& id = link_.identity();
+    if (id.has_keyboard_id)
+        f.keyboard = id.enhanced_keyboard() ? PasteKeyboard::Enhanced : PasteKeyboard::Terminal122;
     f.session = (uint64_t(sessions_started()) << 32) | uint32_t(link_.counters().discoveries);
     return f;
 }

@@ -267,6 +267,7 @@ bool lookup(const FnKey (&table)[N], uint8_t key, bool upper, OperatorAction& ou
         out.kind = upper ? f.shift_kind : f.kind;
         out.function = upper ? f.shift_function : f.function;
         out.aid = upper ? f.shift_aid : f.aid;
+        out.position = key;   // physical position for navigation feedback
         return true;
     }
     return false;

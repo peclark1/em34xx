@@ -375,6 +375,7 @@ void Engine::send_negative(uint32_t sense) {
 }
 
 void Engine::receive(const Record& rec) {
+    ++host_records_;
     switch (rec.opcode) {
     case kOpMessageOn:
         if (!message_waiting_) { message_waiting_ = true; changed(); }
@@ -1695,6 +1696,19 @@ KeyResult Engine::advance_after_field(int fi) {
     const int nf = next_input_field(f.start, true);
     set_cursor(nf >= 0 ? fields_[size_t(nf)].start : home_address());
     return KeyResult::Accepted;
+}
+
+int Engine::block_paste_room() const {
+    if (locked_ || error_ != ErrorState::None || hex_ || insert_ || fer_wait_) return -1;
+    const int fi = field_index_at(cursor_);
+    if (fi < 0) return -1;
+    const Field& f = fields_[size_t(fi)];
+    // Text-block mode does not write passwords or fields that can send an
+    // AID on filling. Leave the last position unused rather than auto-advance.
+    if (f.bypass() || attr_nondisplay(f.attr) || f.auto_enter() ||
+        f.fcw(0x85) == 0x01 || f.fer() || f.signed_numeric() ||
+        cursor_ > f.last_enterable()) return -1;
+    return f.last_enterable() - cursor_;
 }
 
 KeyResult Engine::key_data(uint8_t c) {

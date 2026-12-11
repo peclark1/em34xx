@@ -135,6 +135,8 @@ public:
     int cursor_col() const override { return cursor_ % cols_; }
     Indicators indicators() const override;
     uint64_t generation() const override { return generation_; }
+    uint64_t host_records() const override { return host_records_; }
+    int block_paste_room() const override;
     Rect take_dirty() override;
     unsigned take_alarms() override;
     void snapshot(ScreenSnapshot& out) const override;
@@ -284,6 +286,7 @@ private:
     size_t record_cells_ = 0;         // cells touched by repeat-type operations
 
     uint64_t generation_ = 1;
+    uint64_t host_records_ = 0;
     Rect dirty_;
     unsigned alarms_ = 0;
 };

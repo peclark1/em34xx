@@ -21,7 +21,12 @@ constexpr char kClipboardPasteStopped[] =
 struct PasteStroke {
     uint32_t hid = 0;
     bool shift = false;
+    PasteAction action = PasteAction::Data;
 };
+
+constexpr char kClipboardBlockError[] =
+    "Text block paste needs up to 4096 supported US ASCII characters, line breaks and tabs. "
+    "Use a single-display TN5250 session with editable fields; Enter is never synthesized.";
 
 // US keyboard positions; no terminal function keys or control characters.
 constexpr PasteStroke paste_stroke(unsigned c) {
@@ -49,20 +54,33 @@ constexpr PasteStroke paste_stroke(unsigned c) {
 class ClipboardPaste {
 public:
     template<class Char>
-    bool start(std::basic_string_view<Char> text) {
+    bool start(std::basic_string_view<Char> text, bool block = false) {
         cancel();
         while (!text.empty() && (text.back() == '\r' || text.back() == '\n'))
             text.remove_suffix(1);
         if (text.size() > kClipboardPasteMaxChars) return false;
-        for (Char c : text)
-            if (!paste_stroke(static_cast<unsigned>(c)).hid) return false;
-        for (Char c : text)
-            pending_.push_back(paste_stroke(static_cast<unsigned>(c)));
+        std::deque<PasteStroke> parsed;
+        for (size_t i = 0; i < text.size(); ++i) {
+            const unsigned c = static_cast<unsigned>(text[i]);
+            if (block && (c == '\r' || c == '\n')) {
+                if (c == '\r' && i + 1 < text.size() && text[i + 1] == '\n') ++i;
+                parsed.push_back({0, false, PasteAction::NewLine});
+            } else if (block && c == '\t') {
+                parsed.push_back({0, false, PasteAction::Tab});
+            } else {
+                const auto s = paste_stroke(c);
+                if (!s.hid) return false;
+                parsed.push_back(s);
+            }
+        }
+        pending_ = std::move(parsed);
+        block_ = block;
         return true;
     }
 
     bool empty() const { return pending_.empty(); }
-    void cancel() { pending_.clear(); }
+    bool block() const { return block_; }
+    void cancel() { pending_.clear(); block_ = false; }
     std::optional<PasteStroke> next() {
         if (empty()) return std::nullopt;
         const auto s = pending_.front();
@@ -72,6 +90,7 @@ public:
 
 private:
     std::deque<PasteStroke> pending_;
+    bool block_ = false;
 };
 
 
@@ -85,6 +104,11 @@ public:
     static constexpr uint64_t kInitialQuietMs = 40;
 
     bool start(ClipboardPaste queue, uint64_t now, const PasteFeedback& feedback) {
+        if (queue.block() && (!feedback.supported || !feedback.online ||
+                              feedback.inhibited || feedback.block_room < 0 ||
+                              feedback.keyboard == PasteKeyboard::Unknown)) return false;
+        // Do not replace a block or start one until a pending stroke drains.
+        if (waiting_ && (block_ || queue.block())) return false;
         if (waiting_) {
             // Replace the remaining queue, but never discard the outstanding
             // stroke's acknowledgment or move the request to another session.
@@ -95,6 +119,8 @@ public:
             return true;
         }
         restart_ = false;
+        block_ = queue.block();
+        host_records_ = feedback.host_records;
         queue_ = std::move(queue);
         status_ = queue_.empty() ? PasteStatus::Complete : PasteStatus::Running;
         adaptive_ = feedback.supported;
@@ -132,14 +158,29 @@ public:
             abort();
             return;
         }
+        if (block_ && status_ == PasteStatus::Running &&
+            (f.host_records != host_records_ || f.inhibited)) {
+            abort();
+            return;
+        }
         if (waiting_) {
             if (f.events != baseline_) {
                 if (f.events != baseline_ + 1 || !f.accepted ||
-                    f.position != expected_position_ || f.shift != expected_shift_) {
+                    f.position != expected_position_ || f.shift != expected_shift_ ||
+                    f.action != expected_action_) {
                     abort();
                     return;
                 }
-                // The character was accepted, but the synthetic Shift break
+                if (block_ && status_ == PasteStatus::Running) {
+                    // Refuse cursor wrap, unexpected moves and row skips for data.
+                    const bool moved = expected_action_ == PasteAction::Data
+                        ? f.cursor == before_cursor_ + 1
+                        : f.cursor > before_cursor_ &&
+                          (expected_action_ != PasteAction::NewLine ||
+                           (f.cols > 0 && f.cursor / f.cols > before_cursor_ / f.cols));
+                    if (!moved) { abort(); return; }
+                }
+                // The stroke was accepted, but the synthetic Shift break
                 // and any remaining keyboard bytes must also be consumed.
                 if (keyboard_idle && f.modifiers_clear) {
                     waiting_ = false;
@@ -179,11 +220,31 @@ public:
             return;
         }
 
-        const auto stroke = queue_.next();
+        auto stroke = queue_.next();
         if (!stroke) { status_ = PasteStatus::Complete; return; }
+        if (block_) {
+            if (f.block_room < 0 || f.cursor < 0 || f.cols <= 0 ||
+                f.keyboard == PasteKeyboard::Unknown) { abort(); return; }
+            before_cursor_ = f.cursor;
+            switch (stroke->action) {
+            case PasteAction::Data:
+                if (f.block_room == 0) { abort(); return; }
+                break;
+            case PasteAction::Tab:
+                stroke->hid = 0x2b;  // Field Advance on both keyboard layouts
+                break;
+            case PasteAction::NewLine:
+                // Physical terminal keys, independent of the desktop keymap.
+                stroke->hid = f.keyboard == PasteKeyboard::Enhanced ? 0x28 : 0x4c;
+                stroke->shift = f.keyboard == PasteKeyboard::Enhanced;
+                break;
+            default: abort(); return;
+            }
+        }
         if (adaptive_) {
             expected_position_ = position(stroke->hid);
             expected_shift_ = stroke->shift;
+            expected_action_ = stroke->action;
             if (!expected_position_) { abort(); return; }
         }
         if (!inject(*stroke)) { abort(); return; }
@@ -203,6 +264,10 @@ private:
     PasteStatus status_ = PasteStatus::Idle;
     bool adaptive_ = false, waiting_ = false, first_ = true, restart_ = false;
     uint64_t session_ = 0, baseline_ = 0, due_ = 0, deadline_ = 0;
+    bool block_ = false;
+    uint64_t host_records_ = 0;
+    int before_cursor_ = -1;
+    PasteAction expected_action_ = PasteAction::Data;
     uint8_t expected_position_ = 0;
     bool expected_shift_ = false;
 };

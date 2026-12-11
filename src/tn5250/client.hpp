@@ -64,6 +64,8 @@ public:
     int cursor_col() const override { return engine_.cursor_col(); }
     Indicators indicators() const override { return engine_.indicators(); }
     uint64_t generation() const override { return engine_.generation(); }
+    uint64_t host_records() const override { return engine_.host_records(); }
+    int block_paste_room() const override { return engine_.block_paste_room(); }
     Rect take_dirty() override { return engine_.take_dirty(); }
     unsigned take_alarms() override { return engine_.take_alarms(); }
     void snapshot(ScreenSnapshot& out) const override { engine_.snapshot(out); }

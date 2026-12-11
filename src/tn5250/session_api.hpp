@@ -273,6 +273,10 @@ public:
     virtual Indicators indicators() const = 0;
     // Bumped on every change to cells, cursor, size or indicators.
     virtual uint64_t generation() const = 0;
+    // Host-only record count, distinct from local key/cursor changes.
+    virtual uint64_t host_records() const { return 0; }
+    // Conservative text-block destination check; no support by default.
+    virtual int block_paste_room() const { return -1; }
     // Region changed since the last call (cells only; a size change marks
     // the whole screen). Clears the accumulated region.
     virtual Rect take_dirty() = 0;

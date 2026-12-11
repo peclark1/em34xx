@@ -40,8 +40,10 @@ void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
     paste_feedback_.position = a.position;
     paste_feedback_.shift = a.shift;
     paste_feedback_.accepted = false;
+    paste_feedback_.action = PasteAction::Other;
     switch (a.kind) {
     case K::Character: {
+        paste_feedback_.action = PasteAction::Data;
         const auto result = session_.key_data(a.ebcdic);
         paste_feedback_.accepted = result == tn5250::KeyResult::Accepted && !a.alt;
         return;
@@ -86,7 +88,11 @@ void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
     case KeyFunction::Hex: k = Key::Hex; break;
     default: return;   // Record/Play, Test, Set CP: not modelled by the engine
     }
-    session_.key_function(k);
+    const auto result = session_.key_function(k);
+    if (k == Key::NewLine || k == Key::FieldAdvance) {
+        paste_feedback_.action = k == Key::NewLine ? PasteAction::NewLine : PasteAction::Tab;
+        paste_feedback_.accepted = result == tn5250::KeyResult::Accepted && !a.alt;
+    }
 }
 
 } // namespace wsc

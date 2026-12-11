@@ -858,3 +858,110 @@ TEST_CASE("queued paste is discarded when the outstanding stroke is rejected or 
         CHECK(count == 1);
     }
 }
+
+
+TEST_CASE("text block paste normalizes CRLF, LF, CR and Tab without Enter") {
+    ClipboardPaste q;
+    CHECK_FALSE(q.start(std::string_view("A\nB")));
+    REQUIRE(q.start(std::string_view("A\r\nB\tC\rD\nE\r\n"), true));
+    CHECK(q.block());
+    const PasteAction actions[] = {PasteAction::Data, PasteAction::NewLine,
+        PasteAction::Data, PasteAction::Tab, PasteAction::Data,
+        PasteAction::NewLine, PasteAction::Data, PasteAction::NewLine, PasteAction::Data};
+    for (auto action : actions) {
+        auto s = q.next();
+        REQUIRE(s);
+        CHECK(s->action == action);
+    }
+    CHECK(q.empty());
+    CHECK_FALSE(q.start(std::string_view("A\n^"), true));
+    CHECK(q.empty());
+}
+
+TEST_CASE("text block uses keyboard-specific New Line and confirmed Tab") {
+    for (auto layout : {PasteKeyboard::Terminal122, PasteKeyboard::Enhanced}) {
+        ClipboardPaste q;
+        REQUIRE(q.start(std::string_view("a\nb\tc"), true));
+        PasteFeedback f;
+        f.supported = f.online = f.modifiers_clear = true;
+        f.inhibited = false;
+        f.session = 1;
+        f.keyboard = layout;
+        f.block_room = 20;
+        f.cursor = 10;
+        f.cols = 80;
+        PasteFlow flow;
+        std::vector<PasteStroke> injected;
+        auto pos = [&](uint32_t hid) {
+            return Set3Keyboard::hid_to_set3(layout == PasteKeyboard::Enhanced
+                ? KeyboardType::Enhanced : KeyboardType::Terminal122, hid);
+        };
+        auto inject = [&](PasteStroke s) { injected.push_back(s); return true; };
+        REQUIRE(flow.start(std::move(q), 0, f));
+        flow.advance(40, f, true, pos, inject);
+        for (int i = 0; i < 5; ++i) {
+            REQUIRE(injected.size() == size_t(i + 1));
+            const auto s = injected.back();
+            ++f.events;
+            f.accepted = true;
+            f.position = pos(s.hid);
+            f.shift = s.shift;
+            f.action = s.action;
+            if (i == 1) {
+                CHECK(s.hid == (layout == PasteKeyboard::Enhanced ? 0x28 : 0x4c));
+                CHECK(s.shift == (layout == PasteKeyboard::Enhanced));
+                f.cursor = 90;
+            } else if (i == 3) {
+                CHECK(s.hid == 0x2b);
+                f.cursor = 110;
+            } else {
+                ++f.cursor;
+            }
+            flow.advance(41 + i, f, true, pos, inject);
+        }
+        CHECK(flow.status() == PasteStatus::Complete);
+    }
+}
+
+TEST_CASE("text block refuses fallback and stops on host change or cursor wrap") {
+    ClipboardPaste q;
+    REQUIRE(q.start(std::string_view("a\nb"), true));
+    PasteFlow flow;
+    PasteFeedback f;
+    CHECK_FALSE(flow.start(q, 0, f));
+    f.supported = f.online = f.modifiers_clear = true;
+    f.inhibited = false;
+    f.session = 1;
+    f.keyboard = PasteKeyboard::Terminal122;
+    f.block_room = 10;
+    f.cursor = 100;
+    f.cols = 80;
+    auto pos = [](uint32_t hid) { return Set3Keyboard::hid_to_set3(KeyboardType::Terminal122, hid); };
+    unsigned count = 0;
+    auto inject = [&](PasteStroke) { ++count; return true; };
+    REQUIRE(flow.start(q, 0, f));
+    flow.advance(40, f, true, pos, inject);
+    REQUIRE(count == 1);
+    ++f.host_records;
+    flow.advance(41, f, true, pos, inject);
+    CHECK(flow.status() == PasteStatus::Failed);
+    CHECK(count == 1);
+
+    REQUIRE(flow.start(q, 100, f));
+    flow.advance(140, f, true, pos, inject);
+    ++f.events; f.accepted = true; f.position = pos(0x04); f.action = PasteAction::Data;
+    ++f.cursor;
+    flow.advance(141, f, true, pos, inject);
+    REQUIRE(count == 3);
+    ++f.events; f.position = pos(0x4c); f.action = PasteAction::NewLine;
+    f.cursor = 10;
+    flow.advance(142, f, true, pos, inject);
+    CHECK(flow.status() == PasteStatus::Failed);
+    CHECK(count == 3);
+
+    f.block_room = 0;
+    REQUIRE(flow.start(q, 200, f));
+    flow.advance(240, f, true, pos, inject);
+    CHECK(flow.status() == PasteStatus::Failed);
+    CHECK(count == 3);
+}
