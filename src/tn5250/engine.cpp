@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
+#include <string_view>
 #include <iterator>
 
 namespace em34xx {
@@ -357,6 +359,59 @@ int Engine::error_row() const {
 }
 
 // ---------------------------------------------------------------------------
+// Opt-in read-only QCMD discovery. Print geometry and fixed label positions,
+// never screen text, field contents, commands, history, or host record bytes.
+void Engine::qcmd_diagnostic(const char* event, unsigned opcode) const {
+    static const bool enabled = [] {
+        const char* v = std::getenv("EM34XX_QCMD_DIAGNOSTICS");
+        return v && std::string_view(v) == "1";
+    }();
+    if (!enabled) return;
+    int start = -1, end = -1;
+    paste_input_span(start, end);
+    const auto form = paste_field();
+    const auto ind = indicators();
+    std::fprintf(stderr, "[qcmd] %s opcode=%02X host=%llu read=%llu pending=%u aid_pending=%u online=%u locked=%u inhibited=%u error=%u size=%dx%d cursor=%d field=%d:%d form=%d:%d\\n",
+        event, opcode, static_cast<unsigned long long>(host_epoch_),
+        static_cast<unsigned long long>(input_read_epoch_), unsigned(read_cmd_ != 0),
+        unsigned(pending_aid_ != 0), unsigned(system_available_), unsigned(locked_),
+        unsigned(ind.input_inhibited), unsigned(error_), rows_, cols_, cursor_, start, end, form.start, form.end);
+    const int fi = field_index_at(cursor_);
+    if (fi >= 0) {
+        const auto& f = fields_[size_t(fi)];
+        std::fprintf(stderr, "[qcmd] cursor_field start=%d length=%d ffw=%04X attr=%02X auto_enter=%u monocase=%u adjust=%u fer=%u\\n",
+            f.start, f.length, unsigned(f.ffw), unsigned(f.attr), unsigned(f.auto_enter()),
+            unsigned(f.monocase()), f.adjust(), unsigned(f.fer()));
+    }
+    // Fixed public UI labels only. Do not even decode hidden fields.
+    if (opt_.codepage) {
+        constexpr std::string_view labels[] = {"Command Entry", "Request level:",
+            "All previous commands and messages:", "Previous commands and messages:",
+            "Bottom", "Type command, press Enter.", "===>", "F3=Exit",
+            "F10=Exclude detailed messages", "F11=Display full", "F12=Cancel",
+            "Display Program Messages", "Type reply, press Enter.", "Reply . . .",
+            "Work with Active Jobs"};
+        for (auto label : labels) {
+            for (int r = 0; r < rows_; ++r) {
+                for (int c = 0; c + int(label.size()) <= cols_; ++c) {
+                    bool match = true;
+                    for (size_t i = 0; i < label.size(); ++i) {
+                        const auto& x = cell(r, c + int(i));
+                        if (attr_nondisplay(x.attr) || x.is_attribute() ||
+                            opt_.codepage->to_unicode(x.ch) != char32_t(label[i])) {
+                            match = false; break;
+                        }
+                    }
+                    if (match) std::fprintf(stderr, "[qcmd] label=%.*s row=%d col=%d\\n",
+                        int(label.size()), label.data(), r + 1, c + 1);
+                }
+            }
+        }
+    }
+    std::fflush(stderr);
+}
+
+// ---------------------------------------------------------------------------
 // Records and commands
 
 void Engine::send(uint8_t opcode, uint8_t flags, std::vector<uint8_t> data) {
@@ -391,6 +446,7 @@ void Engine::receive(const Record& rec) {
     default: break;
     }
     if (!rec.data.empty()) process_stream(rec.data, rec.opcode);
+    qcmd_diagnostic("host", rec.opcode);
 }
 
 void Engine::process_stream(const std::vector<uint8_t>& d, uint8_t opcode) {
@@ -1887,6 +1943,7 @@ KeyResult Engine::field_exit(Key how) {
 
 KeyResult Engine::send_aid(Aid aid) {
     const uint8_t a = uint8_t(aid);
+    if (aid == Aid::Enter) qcmd_diagnostic("enter-before", a);
     if (read_cmd_) {
         answer_read(kOpPutGet, read_cmd_, a, false);
         read_cmd_ = 0;
@@ -1897,6 +1954,7 @@ KeyResult Engine::send_aid(Aid aid) {
     lock_keyboard();
     fer_wait_ = false;
     changed();
+    if (aid == Aid::Enter) qcmd_diagnostic("enter-accepted", a);
     return KeyResult::Accepted;
 }
 

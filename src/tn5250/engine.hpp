@@ -180,6 +180,7 @@ private:
     void apply_cc0(uint8_t cc0);
     void apply_cc1(uint8_t cc1, int cursor_order);
     void send_negative(uint32_t sense);
+    void qcmd_diagnostic(const char* event, unsigned opcode) const;
     void send(uint8_t opcode, uint8_t flags, std::vector<uint8_t> data);
     // Per-record limits; over the limit the record ends in a negative response.
     void count_reply();
