@@ -2,7 +2,7 @@
 #include "hw/keyboard_interface.hpp"
 #include "machine/clipboard_paste.hpp"
 #include "machine/qcmd_queue.hpp"
-#include "machine/qcmd_screen.hpp"
+#include "host/twinax/wsc/qcmd_screen_decode.hpp"
 #include "input/keyboard_ids.hpp"
 #include "input/set3_keyboard.hpp"
 
@@ -1363,4 +1363,37 @@ TEST_CASE("QCMD waits across partial inquiry writes before pausing for a reply")
     CHECK_FALSE(q.resume(o, 7));
     CHECK(q.advance(o, 8) == QcmdAction::None);
     CHECK(q.index() == 0);
+}
+
+TEST_CASE("QCMD physical Enter is distinct from ordinary clipboard characters on both keyboards") {
+    for (auto type : {KeyboardType::Terminal122, KeyboardType::Enhanced}) {
+        uint8_t id1 = 0, id2 = 0;
+        REQUIRE(keyboard_id_bytes(type, "us", id1, id2));
+        Set3Keyboard k(type, id1, id2);
+        k.power_on();
+        drain(k);
+        CHECK(Set3Keyboard::hid_to_set3(type, 0xe4) == 0x58);
+        CHECK(Set3Keyboard::hid_to_set3(type, 0x28) == 0x5a);
+        REQUIRE(k.paste_key(0xe4, false));
+        CHECK(drain(k) == Bytes{0x58});
+        ClipboardPaste p;
+        REQUIRE(p.start(std::string_view("A\nB\tC"), PasteMode::Field));
+        while (const auto stroke = p.next()) CHECK(stroke->hid != 0xe4);
+    }
+}
+
+TEST_CASE("QCMD validates every command before starting and stops after cancellation") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    o.command_limit = 5;
+    CHECK_FALSE(q.start("CMD1\nTOOLONG", o, 0));
+    CHECK_FALSE(q.start("CMD1\n CMD2", o, 0));
+    CHECK_FALSE(q.start("CMD1\nCMD2 ", o, 0));
+    REQUIRE(q.start("CMD1\nCMD2", o, 0));
+    REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+    q.cancel();
+    qcmd_typed(o, "CMD1");
+    CHECK(q.advance(o, 2) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Stopped);
+    CHECK_FALSE(q.resume(o, 3));
 }

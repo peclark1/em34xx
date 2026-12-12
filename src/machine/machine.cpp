@@ -116,7 +116,10 @@ StopEvent Machine::run(uint64_t max_instructions, const std::atomic<bool>& user_
             power_cycle_pending_ = false;
             reset();
         }
-        if (paste_flow_.working() && (n & 255u) == 0) tick_paste();
+        if ((n & 255u) == 0) {
+            if (qcmd_active()) tick_qcmd();
+            else if (paste_flow_.working()) tick_paste();
+        }
 
         if (bus_.stop_pending()) {
             const BusStop s = bus_.stop_info();
@@ -187,6 +190,7 @@ ScreenText Machine::screen_text() const {
 }
 
 void Machine::key_event(const HostKeyEvent& ev) {
+    if (ev.pressed && qcmd_dispatching()) cancel_qcmd();
     if (ev.pressed && paste_flow_.working()) cancel_paste();
     (keyboard_ ? keyboard_ : &fallback_keyboard_)->host_key(ev);
 }
@@ -196,6 +200,7 @@ uint64_t Machine::paste_time_ms() const {
 }
 
 bool Machine::start_paste(ClipboardPaste queue) {
+    if (qcmd_active()) return false;
     const auto feedback = line_host_->paste_feedback();
     if (queue.needs_navigation() && (!feedback.supported || !feedback.online)) return false;
     if (queue.needs_newline() && !queue.block()) {
@@ -214,6 +219,7 @@ void Machine::cancel_paste() {
 }
 
 void Machine::stop_paste_for_reset() {
+    cancel_qcmd();
     paste_flow_.abort();
 }
 
@@ -227,11 +233,99 @@ void Machine::tick_paste() {
         LOG_DEBUG("paste", "paste state=%u", unsigned(paste_flow_.status()));
 }
 
+bool Machine::qcmd_active() const {
+    const auto s = qcmd_.state();
+    return s == QcmdState::Ready || s == QcmdState::Typing ||
+        s == QcmdState::EnterPending || s == QcmdState::Waiting || s == QcmdState::Paused;
+}
+
+bool Machine::qcmd_dispatching() const {
+    return qcmd_active() && qcmd_.state() != QcmdState::Paused;
+}
+
+bool Machine::start_qcmd(std::string_view text) {
+    if (qcmd_active() || paste_flow_.working() || !keyboard_ ||
+        !keyboard_->paste_idle() || keyboard_->paste_position(0xe4) != 0x58) return false;
+    QcmdPanel panel;
+    if (!line_host_->qcmd_panel(panel)) return false;
+    const auto f = line_host_->paste_feedback();
+    if (!qcmd_.start(text, qcmd_observation(panel, f), paste_time_ms())) return false;
+    qcmd_before_ = {};
+    qcmd_tick_due_ = 0;
+    return true;
+}
+
+bool Machine::resume_qcmd() {
+    if (paste_flow_.working() || !keyboard_ || !keyboard_->paste_idle()) return false;
+    QcmdPanel panel;
+    if (!line_host_->qcmd_panel(panel)) return false;
+    const auto f = line_host_->paste_feedback();
+    if (!qcmd_.resume(qcmd_observation(panel, f), paste_time_ms())) return false;
+    qcmd_tick_due_ = 0;
+    return true;
+}
+
+void Machine::cancel_qcmd() {
+    if (!qcmd_active()) return;
+    qcmd_.cancel();
+    paste_flow_.cancel();
+    qcmd_before_ = {};
+}
+
+void Machine::tick_qcmd() {
+    const auto now = paste_time_ms();
+    if (now < qcmd_tick_due_) return;
+    qcmd_tick_due_ = now + 5;
+    const auto f = line_host_->paste_feedback();
+    QcmdPanel panel;
+    line_host_->qcmd_panel(panel);
+    const auto state = qcmd_.state();
+    QcmdResult result = QcmdResult::Unknown;
+    if ((state == QcmdState::Waiting || state == QcmdState::EnterPending) &&
+        panel.recognized && qcmd_.index() < qcmd_.commands().size())
+        result = classify_qcmd_history(qcmd_before_, panel, qcmd_.commands()[qcmd_.index()]).result;
+    auto o = qcmd_observation(panel, f, result);
+    if (state == QcmdState::Typing) {
+        const auto ps = paste_flow_.status();
+        o.typing_complete = ps == PasteStatus::Complete && keyboard_ && keyboard_->paste_idle();
+        o.typing_failed = ps == PasteStatus::Failed || ps == PasteStatus::Idle;
+        const auto& cmd = qcmd_.commands()[qcmd_.index()];
+        if (panel.command.size() > cmd.size() ||
+            cmd.compare(0, panel.command.size(), panel.command) != 0 ||
+            f.cursor < panel.start || f.cursor > panel.start + int(cmd.size()))
+            o.typing_failed = true;
+    }
+    const auto action = qcmd_.advance(o, now);
+    if (qcmd_.state() == QcmdState::Stopped) {
+        paste_flow_.cancel();
+        qcmd_before_ = {};
+        return;
+    }
+    if (qcmd_.state() == QcmdState::Complete) {
+        qcmd_before_ = {};
+        return;
+    }
+    if (action == QcmdAction::TypeCommand) {
+        qcmd_before_ = std::move(panel);
+        ClipboardPaste queue;
+        if (!queue.start(std::string_view(qcmd_.commands()[qcmd_.index()])) ||
+            !paste_flow_.start(std::move(queue), now, f)) cancel_qcmd();
+    } else if (action == QcmdAction::SubmitEnter) {
+        // Physical terminal Enter (set-3 58), not Field Exit (set-3 5A).
+        if (!keyboard_ || !keyboard_->paste_idle() ||
+            keyboard_->paste_position(0xe4) != 0x58 ||
+            !paste_key(0xe4, false)) cancel_qcmd();
+    } else if (qcmd_.state() == QcmdState::Typing) {
+        tick_paste();
+    }
+}
+
 bool Machine::paste_key(uint32_t hid, bool shift) {
     return keyboard_ && keyboard_->paste_key(hid, shift);
 }
 
 bool Machine::terminal_key(const std::string& function, bool pressed) {
+    if (pressed && qcmd_dispatching()) cancel_qcmd();
     if (pressed && paste_flow_.working()) cancel_paste();
     return keyboard_ && keyboard_->terminal_key(function, pressed);
 }

@@ -125,6 +125,7 @@ public:
     bool connected() const;       // session negotiated: the cable is plugged
     bool online() const { return online_; }
     PasteFeedback paste_feedback() const;
+    bool qcmd_panel(QcmdPanel& out) const;
     unsigned sessions_started() const { return cycle_.sessions_started(); }
     std::string describe() const;
 
@@ -235,6 +236,7 @@ public:
     std::string describe() const override;
     bool bridges_sessions() const override { return true; }
     PasteFeedback paste_feedback() const override;
+    bool qcmd_panel(QcmdPanel& out) const override;
     void terminal_reset() override;
     bool disconnect_station(unsigned address) override { return address < 8 && hold(uint8_t(address)); }
     std::vector<TwinaxSessionStatus> session_status() const override;

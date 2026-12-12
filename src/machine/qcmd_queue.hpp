@@ -12,8 +12,7 @@ namespace em34xx {
 
 // Host-independent command queue. The caller must supply a validated QCMD
 // observation from the same emulation-thread snapshot as PasteFeedback.
-// No frontend or machine invokes this runner until real screen layouts
-// have been validated. In particular, this header never generates keycodes.
+// This header never generates keycodes; Machine dispatches explicit actions.
 enum class QcmdResult { Unknown, Success, Failure };
 enum class QcmdState { Idle, Ready, Typing, EnterPending, Waiting, Paused, Complete, Stopped };
 enum class QcmdAction { None, TypeCommand, SubmitEnter };
@@ -44,6 +43,7 @@ inline bool parse_qcmd_commands(std::string_view text, std::vector<std::string>&
             text.remove_prefix(end + (crlf ? 2 : 1));
         }
         if (line.find_first_not_of(' ') == std::string_view::npos) continue;
+        if (line.front() == ' ' || line.back() == ' ') return false;
         if (line.size() > kClipboardPasteMaxChars || parsed.size() >= 128) return false;
         for (unsigned char c : line) if (!paste_stroke(c).hid) return false;
         // Preserve text and case. A future preview must show exactly this.

@@ -25,6 +25,9 @@
 #include <QApplication>
 #include <QByteArray>
 #include <QCloseEvent>
+#include <QDockWidget>
+#include <QPlainTextEdit>
+#include <QVBoxLayout>
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -615,6 +618,9 @@ private:
     void build_menus();
     void build_toolbar();
     void build_status_bar();
+    void show_qcmd();
+    void update_qcmd();
+    void cancel_qcmd_ui();
     void apply_zoom();
     void restore_placement();
     void save_placement();
@@ -701,6 +707,13 @@ private:
     bool trust_invalid_ = false;   // the open prompt is the invalid-certificate one
     CurrentProfile cur_;
 
+    QDockWidget* qcmd_dock_ = nullptr;
+    QPlainTextEdit* qcmd_editor_ = nullptr;
+    QLabel* qcmd_status_ = nullptr;
+    QPushButton* qcmd_run_ = nullptr;
+    QPushButton* qcmd_resume_ = nullptr;
+    QPushButton* qcmd_cancel_ = nullptr;
+    QTimer qcmd_timer_;
     QTimer housekeeping_timer_;
     QTimer status_timer_;
     bool signal_seen_ = false;
@@ -770,6 +783,8 @@ MainWindow::MainWindow(Application& app, QtLaunch& launch, const FrontendOptions
 }
 
 MainWindow::~MainWindow() {
+    qcmd_timer_.stop();
+    cancel_qcmd_ui();
     // No new picture calls, then wait out a call in progress and cut the
     // link; a call still queued finds no screen.
     emu_.set_display_callback(nullptr);
@@ -793,6 +808,7 @@ QAction* MainWindow::add_action(QMenu* menu, const QString& text, std::function<
     }
     QObject::connect(a, &QAction::triggered, this, [this, fn = std::move(fn)] {
         screen_->release_keys();
+        cancel_qcmd_ui();
         guarded(this, fn);
         if (isActiveWindow()) screen_->setFocus();
     });
@@ -935,6 +951,8 @@ void MainWindow::build_menus() {
     });
 
     QMenu* terminal = menuBar()->addMenu(QStringLiteral("&Terminal"));
+    add_action(terminal, QStringLiteral("QCMD Command Queue..."), [this] { show_qcmd(); });
+    terminal->addSeparator();
     add_action(terminal, QStringLiteral("&Attn"), [this] { terminal_key("attn"); });
     add_action(terminal, QStringLiteral("&SysRq"), [this] { terminal_key("sysrq"); });
     add_action(terminal, QStringLiteral("&Reset"), [this] { terminal_key("reset"); });
@@ -1097,6 +1115,106 @@ void MainWindow::save_settings_file() {
 
 // Press and release one of the terminal's own keys (Attn, SysRq, Reset,
 // Setup) through the keyboard model.
+// A dock keeps the terminal available for manual inquiry replies and
+// interactive screens. Only explicit Run and Resume can start dispatch.
+void MainWindow::show_qcmd() {
+    if (!qcmd_dock_) {
+        qcmd_dock_ = new QDockWidget(QStringLiteral("QCMD Command Queue (experimental)"), this);
+        qcmd_dock_->setFeatures(QDockWidget::DockWidgetClosable);
+        auto* panel = new QWidget(qcmd_dock_);
+        auto* layout = new QVBoxLayout(panel);
+        auto* instructions = new QLabel(QStringLiteral(
+            "Use CALL QCMD, F11 partial display and F10 detailed messages. "
+            "At Bottom, clear the command field. One command per line (max 73 characters). "
+            "Run submits the displayed list; review it first. Unknown outcomes pause."), panel);
+        instructions->setWordWrap(true);
+        layout->addWidget(instructions);
+        qcmd_editor_ = new QPlainTextEdit(panel);
+        qcmd_editor_->setPlaceholderText(QStringLiteral("Enter or paste CL commands here..."));
+        qcmd_editor_->setMaximumHeight(145);
+        layout->addWidget(qcmd_editor_);
+        qcmd_status_ = new QLabel(panel);
+        qcmd_status_->setTextFormat(Qt::PlainText);
+        qcmd_status_->setWordWrap(true);
+        layout->addWidget(qcmd_status_);
+        auto* buttons = new QHBoxLayout;
+        qcmd_run_ = new QPushButton(QStringLiteral("Run queue"), panel);
+        qcmd_resume_ = new QPushButton(QStringLiteral("Resume / next command"), panel);
+        qcmd_cancel_ = new QPushButton(QStringLiteral("Cancel queue"), panel);
+        buttons->addWidget(qcmd_run_);
+        buttons->addWidget(qcmd_resume_);
+        buttons->addWidget(qcmd_cancel_);
+        buttons->addStretch();
+        layout->addLayout(buttons);
+        qcmd_dock_->setWidget(panel);
+        addDockWidget(Qt::BottomDockWidgetArea, qcmd_dock_);
+        QObject::connect(qcmd_run_, &QPushButton::clicked, this, [this] {
+            screen_->release_keys();
+            const auto bytes = qcmd_editor_->toPlainText().toUtf8();
+            const bool ok = emu_.running() && emu_.with_machine([&](Machine& m) {
+                return m.start_qcmd(std::string_view(bytes.constData(), size_t(bytes.size())));
+            });
+            update_qcmd();
+            if (!ok) statusBar()->showMessage(QStringLiteral(
+                "Queue not started: check command lengths, supported characters, empty QCMD and keyboard readiness."), 7000);
+            if (ok) screen_->setFocus();
+        });
+        QObject::connect(qcmd_resume_, &QPushButton::clicked, this, [this] {
+            screen_->release_keys();
+            const bool ok = emu_.running() && emu_.with_machine([](Machine& m) { return m.resume_qcmd(); });
+            update_qcmd();
+            if (!ok) statusBar()->showMessage(QStringLiteral(
+                "Cannot resume: return to the original QCMD request level with an empty command field."), 7000);
+            if (ok) screen_->setFocus();
+        });
+        QObject::connect(qcmd_cancel_, &QPushButton::clicked, this, [this] {
+            cancel_qcmd_ui();
+            update_qcmd();
+        });
+        QObject::connect(qcmd_dock_, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+            if (!visible) cancel_qcmd_ui();
+        });
+        QObject::connect(&qcmd_timer_, &QTimer::timeout, this, [this] { update_qcmd(); });
+        qcmd_timer_.start(150);
+    }
+    qcmd_dock_->show();
+    update_qcmd();
+}
+
+void MainWindow::cancel_qcmd_ui() {
+    if (qcmd_dock_) emu_.with_machine([](Machine& m) { m.cancel_qcmd(); });
+}
+
+void MainWindow::update_qcmd() {
+    if (!qcmd_dock_ || !qcmd_dock_->isVisible()) return;
+    const auto q = emu_.with_machine([](Machine& m) { return m.qcmd_queue(); });
+    const auto state = q.state();
+    const bool active = state == QcmdState::Ready || state == QcmdState::Typing ||
+        state == QcmdState::EnterPending || state == QcmdState::Waiting || state == QcmdState::Paused;
+    QString label;
+    switch (state) {
+    case QcmdState::Idle: label = QStringLiteral("Ready to preview commands"); break;
+    case QcmdState::Ready: label = QStringLiteral("Preparing next command"); break;
+    case QcmdState::Typing: label = QStringLiteral("Typing and verifying"); break;
+    case QcmdState::EnterPending: label = QStringLiteral("Waiting for Enter acknowledgment"); break;
+    case QcmdState::Waiting: label = QStringLiteral("Waiting for host response"); break;
+    case QcmdState::Paused: label = QStringLiteral("Paused — inspect terminal; Resume advances, never repeats"); break;
+    case QcmdState::Complete: label = QStringLiteral("Queue finished — review returned commands"); break;
+    case QcmdState::Stopped: label = QStringLiteral("Queue stopped — inspect terminal before starting again"); break;
+    }
+    if (!q.commands().empty()) {
+        label += QStringLiteral(" | %1 of %2 processed").arg(qulonglong(q.index())).arg(qulonglong(q.commands().size()));
+        if (q.index() < q.commands().size())
+            label += QStringLiteral("\nCurrent: ") + qs(q.commands()[q.index()]);
+    }
+    if (*q.reason()) label += QStringLiteral("\n") + QString::fromLatin1(q.reason());
+    qcmd_status_->setText(label);
+    qcmd_editor_->setReadOnly(active);
+    qcmd_run_->setEnabled(!active);
+    qcmd_resume_->setEnabled(state == QcmdState::Paused);
+    qcmd_cancel_->setEnabled(active);
+}
+
 void MainWindow::terminal_key(const char* function) {
     const bool ok = emu_.with_machine([&](Machine& m) {
         if (!m.terminal_key(function, true)) return false;
@@ -1712,6 +1830,7 @@ void MainWindow::end_session() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* e) {
+    cancel_qcmd_ui();
     screen_->release_keys();
     if (!quitting_ && !confirm_discard()) {
         e->ignore();
@@ -1729,7 +1848,7 @@ void MainWindow::closeEvent(QCloseEvent* e) {
 
 void MainWindow::changeEvent(QEvent* e) {
     if (e->type() == QEvent::ActivationChange) {
-        if (!isActiveWindow()) screen_->release_keys();
+        if (!isActiveWindow()) { cancel_qcmd_ui(); screen_->release_keys(); }
         else if (!QApplication::activeModalWidget()) screen_->setFocus();
     }
     QMainWindow::changeEvent(e);

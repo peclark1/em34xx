@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host/twinax/wsc/tn5250_bridge.hpp"
+#include "host/twinax/wsc/qcmd_screen_decode.hpp"
 
 #include "util/log.hpp"
 #include "util/strings.hpp"
@@ -103,6 +104,17 @@ PasteFeedback DisplayStationPort::paste_feedback() const {
     f.modifiers_clear = link_.paste_modifiers_clear();
     f.session = (uint64_t(sessions_started()) << 32) | uint32_t(link_.counters().discoveries);
     return f;
+}
+
+bool DisplayStationPort::qcmd_panel(QcmdPanel& out) const {
+    const auto f = paste_feedback();
+    if (!f.online) return false;
+    const auto* cp = client_->engine().options().codepage;
+    if (!cp) return false;
+    tn5250::ScreenSnapshot snap;
+    client_->snapshot(snap);
+    out = recognize_qcmd(snap, f, *cp);
+    return true;
 }
 
 bool DisplayStationPort::connected() const { return client_->state() == tn5250::ConnState::Ready; }
@@ -508,6 +520,10 @@ PasteFeedback Tn5250Bridge::paste_feedback() const {
     // active station can be determined, leave its paste on the legacy path.
     if (displays_.size() != 1) return {};
     return displays_.front()->paste_feedback();
+}
+
+bool Tn5250Bridge::qcmd_panel(QcmdPanel& out) const {
+    return displays_.size() == 1 && displays_.front()->qcmd_panel(out);
 }
 
 void Tn5250Bridge::advance(uint64_t emu_ns) {

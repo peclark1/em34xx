@@ -2,8 +2,6 @@
 #pragma once
 
 #include "machine/qcmd_queue.hpp"
-#include "tn5250/session_api.hpp"
-#include "ebcdic/codepage.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +13,7 @@ namespace em34xx {
 // V2R3 English 24x80, partial display with detailed messages and history at
 // Bottom. Label positions and the 313-cell command field were confirmed
 // by live TN5250 engine diagnostics on V2R3 (2026-12-11).
-// Runtime dispatch remains disabled until the scheduler is integrated.
+// The queue still requires an explicit Run action and live safe field metadata.
 struct QcmdPanel {
     bool recognized = false;
     bool inquiry = false;
@@ -92,27 +90,6 @@ inline QcmdPanel recognize_qcmd_rows(const QcmdRows& rows, const PasteFeedback& 
     return p;
 }
 
-inline QcmdPanel recognize_qcmd(const tn5250::ScreenSnapshot& s,
-                                const PasteFeedback& f, const ebcdic::CodePage& cp) {
-    if (s.rows != 24 || s.cols != 80 || s.cells.size() != 1920 ||
-        s.cursor_row * s.cols + s.cursor_col != f.cursor) return {};
-    QcmdRows rows;
-    for (int r = 0; r < 24; ++r) {
-        for (int c = 0; c < 80; ++c) {
-            const auto& cell = s.at(r, c);
-            // Never decode a hidden field; mark it unknown, not blank.
-            // Attributes/nulls in visible fields are rendered as spaces.
-            char ch = ' ';
-            if (tn5250::attr_nondisplay(cell.attr) && !cell.is_attribute()) ch = '\x01';
-            else if (!cell.is_attribute() && cell.ch != 0) {
-                const auto u = cp.to_unicode(cell.ch);
-                ch = u >= 0x20 && u <= 0x7e ? char(u) : '\x01';
-            }
-            rows[r] += ch;
-        }
-    }
-    return recognize_qcmd_rows(rows, f);
-}
 
 struct QcmdHistoryDelta {
     bool certain = false;
