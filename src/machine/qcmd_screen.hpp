@@ -130,6 +130,39 @@ inline bool qcmd_history_command(std::string_view line, int& level, std::string_
     return true;
 }
 
+// A single submitted command is stronger evidence than a bare page overlap.
+// Consider only alignments whose appended tail starts with that exact echo
+// at the original request level and contains no subsequent command echo.
+// Never choose an alignment based on whether its result looks successful.
+inline QcmdHistoryDelta qcmd_submission_delta(const std::vector<std::string>& before,
+                                               const std::vector<std::string>& after,
+                                               int level, std::string_view submitted) {
+    QcmdHistoryDelta d;
+    if (after.empty() || before == after) return d;
+    size_t matches = 0;
+    const auto consider = [&](size_t n) {
+        if (n >= after.size()) return;
+        int actual_level = -1;
+        std::string_view command;
+        if (!qcmd_history_command(after[n], actual_level, command) ||
+            actual_level != level || command != submitted) return;
+        for (size_t i = n + 1; i < after.size(); ++i)
+            if (qcmd_history_command(after[i], actual_level, command)) return;
+        ++matches;
+        if (matches == 1)
+            d.appended.assign(after.begin() + n, after.end());
+    };
+    if (before.empty()) consider(0);
+    else {
+        for (size_t n = 1; n <= std::min(before.size(), after.size()); ++n) {
+            if (std::equal(before.end() - n, before.end(), after.begin())) consider(n);
+        }
+    }
+    if (matches != 1) return {};
+    d.certain = true;
+    return d;
+}
+
 struct QcmdHistoryResult {
     QcmdResult result = QcmdResult::Unknown;
     bool matched = false;
@@ -147,7 +180,7 @@ inline QcmdHistoryResult classify_qcmd_history(const QcmdPanel& before,
     QcmdHistoryResult r;
     if (!before.recognized || !after.recognized || before.level != after.level)
         return r;
-    const auto d = qcmd_history_delta(before.history, after.history);
+    const auto d = qcmd_submission_delta(before.history, after.history, after.level, submitted);
     if (!d.certain || d.appended.empty()) return r;
     int level = -1;
     std::string_view command;

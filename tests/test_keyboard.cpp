@@ -1397,3 +1397,50 @@ TEST_CASE("QCMD validates every command before starting and stops after cancella
     CHECK(q.state() == QcmdState::Stopped);
     CHECK_FALSE(q.resume(o, 3));
 }
+
+TEST_CASE("QCMD single submission disambiguates repeated inquiry history in live V2R3 test") {
+    const std::string cmd = "CHKOBJ OBJ(PASTETEST/TEST) OBJTYPE(*PGM)";
+    QcmdPanel before, after;
+    before.recognized = after.recognized = true;
+    before.level = after.level = 4;
+    // Reconstructed preceding page from the live screenshot: the final
+    // CHKOBJ is new, and one old row has scrolled out of view.
+    after.history = {
+        "  4 > CALL PGM(PASTETEST/INQTEST)",
+        "      COMMAND QUEUE INQUIRY TEST",
+        "    ? y",
+        "  4 > " + cmd,
+        "  4 > DLYJOB DLY(5)",
+        "  4 > CHKOBJ OBJ(PASTETEST/ZZQCMDTEST) OBJTYPE(*PGM)",
+        "      Object ZZQCMDTEST in library PASTETEST not found.",
+        "  4 > WRKACTJOB",
+        "  4 > CALL PGM(PASTETEST/INQTEST)",
+        "      COMMAND QUEUE INQUIRY TEST",
+        "    ? y",
+        "  4 > " + cmd
+    };
+    before.history = after.history;
+    before.history.pop_back();
+    before.history.insert(before.history.begin(), "      Earlier history");
+    CHECK_FALSE(qcmd_history_delta(before.history, after.history).certain);
+    const auto d = qcmd_submission_delta(before.history, after.history, 4, cmd);
+    REQUIRE(d.certain);
+    REQUIRE(d.appended.size() == 1);
+    CHECK(d.appended[0] == "  4 > " + cmd);
+    const auto r = classify_qcmd_history(before, after, cmd);
+    CHECK(r.matched);
+    CHECK(r.result == QcmdResult::Success);
+    CHECK_FALSE(classify_qcmd_history(after, after, cmd).matched);
+    CHECK_FALSE(qcmd_submission_delta(before.history, after.history, 3, cmd).certain);
+}
+
+TEST_CASE("QCMD submission alignment still refuses lost history and extra command echoes") {
+    const std::string cmd = "DLYJOB DLY(5)";
+    const std::string echo = "  4 > " + cmd;
+    CHECK_FALSE(qcmd_submission_delta({"Old"}, {echo}, 4, cmd).certain);
+    CHECK_FALSE(qcmd_submission_delta({"Old"}, {"Old", echo, echo}, 4, cmd).certain);
+    CHECK_FALSE(qcmd_submission_delta({echo, echo}, {echo, echo}, 4, cmd).certain);
+    auto d = qcmd_submission_delta({"Old"}, {"Old", echo, "      Unknown diagnostic"}, 4, cmd);
+    REQUIRE(d.certain);
+    CHECK(d.appended.size() == 2);
+}
