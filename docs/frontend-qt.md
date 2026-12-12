@@ -320,3 +320,5 @@ Facts and their standing:
 As em34xxw's: no sound (the alarm is silent), no printer sessions, one
 global keymap. The colour 3486/3487's monitor alignment is marked done by
 the model (docs/bringup-3486.md).
+
+The experimental QCMD Command Queue editor accepts both Ctrl+V and Ctrl+Shift+V locally while it has focus. Ctrl+Shift+C and Ctrl+Shift+A also act on the editor. Terminal clipboard accelerators are scoped to the terminal screen; a read-only queue consumes its paste chord without forwarding input to the host.

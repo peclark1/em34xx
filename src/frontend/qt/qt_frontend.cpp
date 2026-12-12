@@ -244,6 +244,30 @@ struct ScreenLink {
     bool wake_pending = false;   // one queued call in flight at a time
 };
 
+// The queue is a text editor, not a terminal keyboard. Claim the
+// terminal's clipboard chords before Qt's window shortcuts see them.
+class QcmdEditor : public QPlainTextEdit {
+public:
+    using QPlainTextEdit::QPlainTextEdit;
+protected:
+    bool event(QEvent* e) override {
+        if (e->type() == QEvent::ShortcutOverride || e->type() == QEvent::KeyPress) {
+            auto* k = static_cast<QKeyEvent*>(e);
+            if (k->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier) &&
+                (k->key() == Qt::Key_V || k->key() == Qt::Key_C || k->key() == Qt::Key_A)) {
+                e->accept();
+                if (e->type() == QEvent::KeyPress && !k->isAutoRepeat()) {
+                    if (k->key() == Qt::Key_V) { if (!isReadOnly()) paste(); }
+                    else if (k->key() == Qt::Key_C) copy();
+                    else selectAll();
+                }
+                return true;
+            }
+        }
+        return QPlainTextEdit::event(e);
+    }
+};
+
 // The terminal's screen: the tube image at the widget's real pixel size,
 // centred on black, and the host keyboard while it has the focus.
 class ScreenWidget : public QWidget {
@@ -850,6 +874,12 @@ void MainWindow::build_menus() {
             statusBar()->showMessage(QString::fromLatin1(kClipboardPasteError), 5000);
     }, cs(Qt::Key_V));
     paste->setAutoRepeat(false);
+    // Terminal clipboard accelerators require terminal focus, not just
+    // an active main window. Explicit menu actions remain available.
+    for (auto* action : {copy, paste, select_all}) {
+        screen_->addAction(action);
+        action->setShortcutContext(Qt::WidgetShortcut);
+    }
     QAction* paste_fields = add_action(edit, QStringLiteral("Paste Fields"), [this] {
         if (!screen_->paste_text(QApplication::clipboard()->text(), PasteMode::Field))
             statusBar()->showMessage(QString::fromLatin1(kClipboardPasteError), 5000);
@@ -1130,7 +1160,8 @@ void MainWindow::show_qcmd() {
             "Run submits the displayed list; review it first. Unknown outcomes pause."), panel);
         instructions->setWordWrap(true);
         layout->addWidget(instructions);
-        qcmd_editor_ = new QPlainTextEdit(panel);
+        qcmd_editor_ = new QcmdEditor(panel);
+        qcmd_editor_->setObjectName(QStringLiteral("qcmdEditor"));
         qcmd_editor_->setPlaceholderText(QStringLiteral("Enter or paste CL commands here..."));
         qcmd_editor_->setMaximumHeight(145);
         layout->addWidget(qcmd_editor_);
