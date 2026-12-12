@@ -202,6 +202,8 @@ public:
     PasteStatus paste_status() const { return paste_flow_.status(); }
     bool start_qcmd(std::string_view text);
     bool resume_qcmd();
+    bool can_resume_qcmd() const;
+    std::string qcmd_pause_detail() const;
     void cancel_qcmd();
     void interrupt_qcmd();
     const QcmdQueue& qcmd_queue() const { return qcmd_; }

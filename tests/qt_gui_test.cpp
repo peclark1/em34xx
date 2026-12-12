@@ -971,50 +971,58 @@ int main(int argc, char** argv) {
                  QWidget* d = window_titled("Connect to Profile");
                  return d && click(d, "Close");
              }},
-            {"open queue", [] { return trigger("Terminal", "QCMD Command Queue..."); }},
-            {"queue clipboard chords", [] {
+            {"clipboard and menu", [] {
                  auto* w = main_window();
-                 auto* editor = w ? w->findChild<QPlainTextEdit*>(QStringLiteral("qcmdEditor")) : nullptr;
-                 if (!editor || !editor->isVisible()) return false;
-                 editor->setFocus();
-                 if (!editor->hasFocus()) return false;
-                 QAction* terminal_paste = nullptr;
+                 if (!w || QApplication::activeModalWidget()) return false;
+                 auto* run = w->findChild<QAction*>(QStringLiteral("qcmdRunAction"));
+                 auto* strip = w->findChild<QWidget*>(QStringLiteral("qcmdStatusStrip"));
+                 if (!run || !strip) { fail("QCMD controls missing"); return true; }
+                 if (strip->isVisible()) fail("idle queue takes status bar space");
+                 if (run->shortcutContext() != Qt::WidgetShortcut ||
+                     !w->centralWidget()->actions().contains(run))
+                     fail("queue shortcut not scoped to terminal screen");
                  for (auto* a : w->findChildren<QAction*>())
-                     if (plain(a->text()) == QStringLiteral("Paste")) terminal_paste = a;
-                 if (!terminal_paste) { fail("terminal paste action missing"); return true; }
-                 int terminal_calls = 0;
-                 const auto connection = QObject::connect(terminal_paste, &QAction::triggered,
-                     editor, [&] { ++terminal_calls; });
-                 auto chord = [&](Qt::Key key, Qt::KeyboardModifiers mods) {
-                     QKeyEvent e(QEvent::KeyPress, key, mods);
-                     QApplication::sendEvent(editor, &e);
-                 };
-                 const auto mods = Qt::ControlModifier | Qt::ShiftModifier;
+                     if (plain(a->text()) == QStringLiteral("Paste") &&
+                         (a->shortcutContext() != Qt::WidgetShortcut ||
+                          !w->centralWidget()->actions().contains(a)))
+                         fail("normal terminal paste not scoped to terminal");
+                 QApplication::clipboard()->setText(QStringLiteral("DLYJOB DLY(5)\nCHKOBJ OBJ(QSYS/QCMD) OBJTYPE(*PGM)"));
+                 return trigger("Terminal", "Run Commands from Clipboard...");
+             }},
+            {"confirmation is read-only and snapshot stable", [] {
+                 auto* d = QApplication::activeModalWidget();
+                 if (!d || d->objectName() != QStringLiteral("qcmdConfirm")) return false;
+                 auto* preview = d->findChild<QPlainTextEdit*>(QStringLiteral("qcmdPreview"));
+                 if (!preview || !preview->isReadOnly()) { fail("confirmation preview not read-only"); return click(d, "Cancel"); }
+                 const auto expected = QStringLiteral("DLYJOB DLY(5)\nCHKOBJ OBJ(QSYS/QCMD) OBJTYPE(*PGM)");
+                 if (preview->toPlainText() != expected) fail("confirmation changed command text");
+                 QApplication::clipboard()->setText(QStringLiteral("different clipboard"));
+                 if (preview->toPlainText() != expected) fail("preview reread clipboard");
+                 auto* run = d->findChild<QPushButton*>(QStringLiteral("qcmdConfirmRun"));
+                 if (!run || run->text() != QStringLiteral("Run 2 Commands") || run->isDefault())
+                     fail("confirmation lacks explicit non-default Run button");
+                 return click(d, "Cancel");
+             }},
+            {"cancel confirmation leaves no queue", [] {
+                 auto* w = main_window();
+                 if (!w || QApplication::activeModalWidget()) return false;
+                 auto* strip = w->findChild<QWidget*>(QStringLiteral("qcmdStatusStrip"));
+                 if (!strip || strip->isVisible()) fail("cancelled preview left an active queue");
+                 auto* run = w->findChild<QAction*>(QStringLiteral("qcmdRunAction"));
+                 if (!run || !run->isEnabled()) fail("queue action unavailable after cancel");
                  QApplication::clipboard()->setText(QStringLiteral("DLYJOB DLY(5)"));
-                 chord(Qt::Key_V, mods);
-                 if (editor->toPlainText() != QStringLiteral("DLYJOB DLY(5)"))
-                     fail("Ctrl+Shift+V did not paste into queue");
-                 chord(Qt::Key_A, mods);
-                 QApplication::clipboard()->setText(QStringLiteral("different"));
-                 chord(Qt::Key_C, mods);
-                 if (QApplication::clipboard()->text() != editor->toPlainText())
-                     fail("queue copy/select chords did not act locally");
-                 QApplication::clipboard()->setText(QStringLiteral("CHKOBJ OBJ(QSYS/QCMD) OBJTYPE(*PGM)"));
-                 chord(Qt::Key_V, Qt::ControlModifier);
-                 if (editor->toPlainText() != QApplication::clipboard()->text())
-                     fail("standard Ctrl+V did not paste into queue");
-                 const auto original = editor->toPlainText();
-                 editor->setReadOnly(true);
-                 QApplication::clipboard()->setText(QStringLiteral("must not paste"));
-                 chord(Qt::Key_V, mods);
-                 editor->setReadOnly(false);
-                 if (editor->toPlainText() != original) fail("read-only queue accepted paste");
-                 if (terminal_calls != 0) fail("editor shortcut triggered terminal paste");
-                 if (!editor->hasFocus()) fail("editor lost focus after paste");
-                 if (terminal_paste->shortcutContext() != Qt::WidgetShortcut ||
-                     !w->centralWidget()->actions().contains(terminal_paste))
-                     fail("terminal paste not scoped to screen");
-                 QObject::disconnect(connection);
+                 return trigger("Terminal", "Run Commands from Clipboard...");
+             }},
+            {"confirmed run without host is rejected", [] {
+                 auto* d = QApplication::activeModalWidget();
+                 if (!d || d->objectName() != QStringLiteral("qcmdConfirm")) return false;
+                 return click(d, "Run 1 Command");
+             }},
+            {"no host queue remains idle", [] {
+                 auto* w = main_window();
+                 if (!w || QApplication::activeModalWidget()) return false;
+                 auto* strip = w->findChild<QWidget*>(QStringLiteral("qcmdStatusStrip"));
+                 if (!strip || strip->isVisible()) fail("queue started without host QCMD");
                  return true;
              }},
             {"exit", [] { return trigger("File", "Exit"); }},

@@ -191,11 +191,13 @@ public:
 
     // Explicit operator decision to continue with the NEXT command after
     // inspecting a returned/interactive screen. Never resubmit the old one.
+    bool can_resume(const QcmdObservation& o) const {
+        return state_ == QcmdState::Paused && resume_allowed_ && empty_ready(o) &&
+            o.input.session == session_ && o.request_level == level_ &&
+            o.input.input_read_epoch > read_epoch_ && o.input.host_epoch > host_epoch_;
+    }
     bool resume(const QcmdObservation& o, uint64_t now) {
-        if (state_ != QcmdState::Paused || !resume_allowed_ || !empty_ready(o) ||
-            o.input.session != session_ || o.request_level != level_ ||
-            o.input.input_read_epoch <= read_epoch_ || o.input.host_epoch <= host_epoch_)
-            return false;
+        if (!can_resume(o)) return false;
         if (entries_[index_] == QcmdEntry::Submitted) entries_[index_] = QcmdEntry::Returned;
         next(o, now);
         return true;

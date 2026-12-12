@@ -1299,9 +1299,12 @@ TEST_CASE("QCMD records retained failure and requires clearing the command befor
     // A paused queue must survive that interruption and remain resumable.
     if (q.dispatching()) q.cancel();
     CHECK(q.state() == QcmdState::Paused);
+    CHECK_FALSE(q.can_resume(o));
     CHECK_FALSE(q.resume(o, 4));
     o.command_text = {};
+    CHECK(q.can_resume(o));
     REQUIRE(q.resume(o, 5));
+    CHECK_FALSE(q.can_resume(o));
     CHECK(q.index() == 1);
 }
 

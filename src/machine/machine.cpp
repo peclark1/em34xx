@@ -255,6 +255,34 @@ bool Machine::start_qcmd(std::string_view text) {
     return true;
 }
 
+// Read-only frontend queries. The resume action itself revalidates all
+// conditions under the machine lock; a displayed enabled button is not
+// authorization to type into a changed screen.
+bool Machine::can_resume_qcmd() const {
+    if (qcmd_.state() != QcmdState::Paused || paste_flow_.working() ||
+        !keyboard_ || !keyboard_->paste_idle()) return false;
+    QcmdPanel panel;
+    if (!line_host_->qcmd_panel(panel)) return false;
+    return qcmd_.can_resume(qcmd_observation(panel, line_host_->paste_feedback()));
+}
+
+std::string Machine::qcmd_pause_detail() const {
+    if (qcmd_.state() != QcmdState::Paused || qcmd_.index() >= qcmd_.commands().size()) return {};
+    QcmdPanel panel;
+    if (!line_host_->qcmd_panel(panel)) return {};
+    if (panel.inquiry) return "Operator inquiry requires a reply. Respond on the terminal.";
+    const auto r = classify_qcmd_history(qcmd_before_, panel, qcmd_.commands()[qcmd_.index()]);
+    if (!r.matched) return {};
+    std::string detail;
+    // Do not redisplay operator replies or potentially sensitive reply text.
+    if (r.operator_reply) return "Operator reply recorded; review the terminal history.";
+    for (const auto& message : r.messages) {
+        if (!detail.empty()) detail += '\n';
+        detail += message;
+    }
+    return detail;
+}
+
 bool Machine::resume_qcmd() {
     if (paste_flow_.working() || !keyboard_ || !keyboard_->paste_idle()) return false;
     QcmdPanel panel;

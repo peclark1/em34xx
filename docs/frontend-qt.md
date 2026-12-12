@@ -321,4 +321,8 @@ As em34xxw's: no sound (the alarm is silent), no printer sessions, one
 global keymap. The colour 3486/3487's monitor alignment is marked done by
 the model (docs/bringup-3486.md).
 
-The experimental QCMD Command Queue editor accepts both Ctrl+V and Ctrl+Shift+V locally while it has focus. Ctrl+Shift+C and Ctrl+Shift+A also act on the editor. Terminal clipboard accelerators are scoped to the terminal screen; a read-only queue consumes its paste chord without forwarding input to the host.
+### Experimental QCMD command queue
+
+Copy one CL command per line, enter QCMD partial display with detailed messages and history at Bottom, then select **Terminal > Run Commands from Clipboard...** (Ctrl+Shift+R, also in the screen context menu). Review the read-only clipboard snapshot and explicitly confirm Run. Normal Paste (Ctrl+Shift+V) never runs commands. No dock or separate command editor is required.
+
+The existing status bar shows queue progress and Cancel, with Resume available only at a validated return to the original empty QCMD field. Non-modal pause notifications identify the current command and visible messages when unambiguous. Dismiss the notice and interact with the terminal; resume always advances, never repeats. A completion or stopped summary remains briefly in the status bar. Manual key input or loss of window activation stops a dispatching queue; a paused queue survives these incidental events. Explicit cancellation and session replacement/reset still stop the queue. No command lists or result logs are persisted by this feature. Initial support is Qt and English 24x80 V2R3 QCMD, with 73-character commands and conservative result classification.
