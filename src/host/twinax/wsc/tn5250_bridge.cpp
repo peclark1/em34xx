@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host/twinax/wsc/tn5250_bridge.hpp"
-#include "host/twinax/wsc/qcmd_screen_decode.hpp"
+#include "tn5250/qcmd_screen_decode.hpp"
 
 #include "util/log.hpp"
 #include "util/strings.hpp"

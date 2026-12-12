@@ -2,7 +2,7 @@
 #include "hw/keyboard_interface.hpp"
 #include "machine/clipboard_paste.hpp"
 #include "machine/qcmd_queue.hpp"
-#include "host/twinax/wsc/qcmd_screen_decode.hpp"
+#include "tn5250/qcmd_screen_decode.hpp"
 #include "input/keyboard_ids.hpp"
 #include "input/set3_keyboard.hpp"
 
