@@ -1295,6 +1295,10 @@ TEST_CASE("QCMD records retained failure and requires clearing the command befor
     CHECK(q.advance(o, 3) == QcmdAction::None);
     CHECK(q.state() == QcmdState::Paused);
     CHECK(q.entries()[0] == QcmdEntry::Failed);
+    // The UI uses dispatching() for incidental focus/menu interruption.
+    // A paused queue must survive that interruption and remain resumable.
+    if (q.dispatching()) q.cancel();
+    CHECK(q.state() == QcmdState::Paused);
     CHECK_FALSE(q.resume(o, 4));
     o.command_text = {};
     REQUIRE(q.resume(o, 5));
@@ -1443,4 +1447,30 @@ TEST_CASE("QCMD submission alignment still refuses lost history and extra comman
     auto d = qcmd_submission_delta({"Old"}, {"Old", echo, "      Unknown diagnostic"}, 4, cmd);
     REQUIRE(d.certain);
     CHECK(d.appended.size() == 2);
+}
+
+TEST_CASE("QCMD incidental interruptions stop dispatch but preserve paused recovery") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    REQUIRE(q.start("CMD1\nCMD2", o, 0));
+    CHECK(q.dispatching());
+    if (q.dispatching()) q.cancel();
+    CHECK(q.state() == QcmdState::Stopped);
+    CHECK_FALSE(q.dispatching());
+    REQUIRE(q.start("CMD1\nCMD2", o, 1));
+    REQUIRE(q.advance(o, 2) == QcmdAction::TypeCommand);
+    CHECK(q.dispatching());
+    qcmd_typed(o, "CMD1");
+    REQUIRE(q.advance(o, 3) == QcmdAction::SubmitEnter);
+    ++o.input.events;
+    o.input.enter_accepted = true;
+    qcmd_return(o, QcmdResult::Unknown);
+    CHECK(q.advance(o, 4) == QcmdAction::None);
+    REQUIRE(q.state() == QcmdState::Paused);
+    CHECK_FALSE(q.dispatching());
+    if (q.dispatching()) q.cancel();
+    CHECK(q.state() == QcmdState::Paused);
+    q.cancel(); // explicit Cancel is still honored while paused
+    CHECK(q.state() == QcmdState::Stopped);
+    CHECK_FALSE(q.resume(o, 5));
 }

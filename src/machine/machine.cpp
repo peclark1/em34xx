@@ -240,7 +240,7 @@ bool Machine::qcmd_active() const {
 }
 
 bool Machine::qcmd_dispatching() const {
-    return qcmd_active() && qcmd_.state() != QcmdState::Paused;
+    return qcmd_.dispatching();
 }
 
 bool Machine::start_qcmd(std::string_view text) {
@@ -263,6 +263,10 @@ bool Machine::resume_qcmd() {
     if (!qcmd_.resume(qcmd_observation(panel, f), paste_time_ms())) return false;
     qcmd_tick_due_ = 0;
     return true;
+}
+
+void Machine::interrupt_qcmd() {
+    if (qcmd_.dispatching()) cancel_qcmd();
 }
 
 void Machine::cancel_qcmd() {

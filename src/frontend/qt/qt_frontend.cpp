@@ -621,6 +621,7 @@ private:
     void show_qcmd();
     void update_qcmd();
     void cancel_qcmd_ui();
+    void interrupt_qcmd_ui();
     void apply_zoom();
     void restore_placement();
     void save_placement();
@@ -808,7 +809,7 @@ QAction* MainWindow::add_action(QMenu* menu, const QString& text, std::function<
     }
     QObject::connect(a, &QAction::triggered, this, [this, fn = std::move(fn)] {
         screen_->release_keys();
-        cancel_qcmd_ui();
+        interrupt_qcmd_ui();
         guarded(this, fn);
         if (isActiveWindow()) screen_->setFocus();
     });
@@ -1172,7 +1173,10 @@ void MainWindow::show_qcmd() {
             update_qcmd();
         });
         QObject::connect(qcmd_dock_, &QDockWidget::visibilityChanged, this, [this](bool visible) {
-            if (!visible) cancel_qcmd_ui();
+            // visibilityChanged also fires on minimize/desktop switching.
+            // Preserve paused queues; explicit Cancel or session teardown
+            // still discards them. Reopening the dock never resumes by itself.
+            if (!visible) interrupt_qcmd_ui();
         });
         QObject::connect(&qcmd_timer_, &QTimer::timeout, this, [this] { update_qcmd(); });
         qcmd_timer_.start(150);
@@ -1183,6 +1187,10 @@ void MainWindow::show_qcmd() {
 
 void MainWindow::cancel_qcmd_ui() {
     if (qcmd_dock_) emu_.with_machine([](Machine& m) { m.cancel_qcmd(); });
+}
+
+void MainWindow::interrupt_qcmd_ui() {
+    if (qcmd_dock_) emu_.with_machine([](Machine& m) { m.interrupt_qcmd(); });
 }
 
 void MainWindow::update_qcmd() {
@@ -1848,7 +1856,7 @@ void MainWindow::closeEvent(QCloseEvent* e) {
 
 void MainWindow::changeEvent(QEvent* e) {
     if (e->type() == QEvent::ActivationChange) {
-        if (!isActiveWindow()) { cancel_qcmd_ui(); screen_->release_keys(); }
+        if (!isActiveWindow()) { interrupt_qcmd_ui(); screen_->release_keys(); }
         else if (!QApplication::activeModalWidget()) screen_->setFocus();
     }
     QMainWindow::changeEvent(e);

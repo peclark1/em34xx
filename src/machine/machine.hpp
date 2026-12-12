@@ -203,6 +203,7 @@ public:
     bool start_qcmd(std::string_view text);
     bool resume_qcmd();
     void cancel_qcmd();
+    void interrupt_qcmd();
     const QcmdQueue& qcmd_queue() const { return qcmd_; }
     // KeyboardSink::terminal_key / set_host_keymap on the model's keyboard;
     // a new keymap is also recorded in options().keymap.

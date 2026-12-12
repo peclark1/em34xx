@@ -82,6 +82,12 @@ public:
     }
 
     QcmdState state() const { return state_; }
+    // Incidental UI/manual input interruptions stop dispatch, but must not
+    // discard an already paused queue awaiting explicit operator recovery.
+    bool dispatching() const {
+        return state_ == QcmdState::Ready || state_ == QcmdState::Typing ||
+            state_ == QcmdState::EnterPending || state_ == QcmdState::Waiting;
+    }
     size_t index() const { return index_; }
     const std::vector<std::string>& commands() const { return commands_; }
     const std::vector<QcmdEntry>& entries() const { return entries_; }
