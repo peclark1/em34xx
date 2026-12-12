@@ -13,8 +13,9 @@
 namespace em34xx {
 
 // V2R3 English 24x80, partial display with detailed messages and history at
-// Bottom. Coordinates are inferred from live screenshots, not a wire capture.
-// Until live metadata is confirmed this recognizer is diagnostic-only.
+// Bottom. Label positions and the 313-cell command field were confirmed
+// by live TN5250 engine diagnostics on V2R3 (2026-12-11).
+// Runtime dispatch remains disabled until the scheduler is integrated.
 struct QcmdPanel {
     bool recognized = false;
     bool inquiry = false;
@@ -61,18 +62,19 @@ inline QcmdPanel recognize_qcmd_rows(const QcmdRows& rows, const PasteFeedback& 
     }
     if (n == 0) return p;
     constexpr int start = 17 * 80 + 6;
-    // Require a safe visible field at the exact observed start. Initially
-    // type only on the first line, regardless of the actual field length.
-    // Reject a field that extends into the function-key rows.
+    constexpr int end = 21 * 80 - 1;
+    // Require the exact contiguous field confirmed by the V2R3 live log.
+    // Keep typing within the first physical row until history wrapping
+    // is implemented and tested.
     if (f.field_start != start || f.form_start != start ||
-        f.field_end != f.form_end || f.field_end <= start ||
-        f.field_end > 21 * 80 || f.cursor < start || f.cursor >= f.field_end)
+        f.field_end != end || f.form_end != end ||
+        f.cursor < start || f.cursor >= end)
         return p;
     std::string field;
     for (int a = start; a < f.field_end; ++a) field += rows[a / 80][a % 80];
     field = qcmd_trim_right(std::move(field));
-    // Refuse continuation rows and unsupported decoded bytes. Check the
-    // remaining visible input area too, even if split into multiple fields.
+    // Refuse continuation rows and unsupported decoded bytes. The final
+    // cell before the function keys must also be blank.
     if (field.size() > 74 || field.find('\x01') != std::string::npos) return p;
     for (int a = f.field_end; a < 21 * 80; ++a)
         if (rows[a / 80][a % 80] != ' ') return p;

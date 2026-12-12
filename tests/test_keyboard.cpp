@@ -1212,7 +1212,7 @@ TEST_CASE("QCMD V2R3 partial detailed layout requires visible safe field and his
     CHECK(p.command.empty());
     CHECK(p.limit == 73);
     CHECK(p.history.size() == 3);
-    for (int scenario = 0; scenario < 7; ++scenario) {
+    for (int scenario = 0; scenario < 9; ++scenario) {
         auto bad = rows;
         auto feedback = f;
         if (scenario == 0) bad[0].replace(33, 13, "Other Display");
@@ -1222,6 +1222,8 @@ TEST_CASE("QCMD V2R3 partial detailed layout requires visible safe field and his
         if (scenario == 4) feedback.form_start = -1;
         if (scenario == 5) bad[18][10] = 'X';
         if (scenario == 6) feedback.cols = 132;
+        if (scenario == 7) --feedback.field_end, --feedback.form_end;
+        if (scenario == 8) ++feedback.field_end, ++feedback.form_end;
         CHECK_FALSE(recognize_qcmd_rows(bad, feedback).recognized);
     }
     QcmdRows inquiry;
@@ -1297,4 +1299,68 @@ TEST_CASE("QCMD records retained failure and requires clearing the command befor
     o.command_text = {};
     REQUIRE(q.resume(o, 5));
     CHECK(q.index() == 1);
+}
+
+TEST_CASE("QCMD V2R3 live geometry through decoded EBCDIC snapshot") {
+    const auto rows = qcmd_panel_rows();
+    auto f = qcmd_panel_feedback();
+    const auto* cp = ebcdic::CodePage::find("37");
+    REQUIRE(cp);
+    tn5250::ScreenSnapshot s;
+    s.rows = 24; s.cols = 80; s.cursor_row = 17; s.cursor_col = 6;
+    for (const auto& row : rows) {
+        for (unsigned char ch : row) {
+            tn5250::Cell cell;
+            REQUIRE(cp->from_unicode(ch, cell.ch));
+            s.cells.push_back(cell);
+        }
+    }
+    auto panel = recognize_qcmd(s, f, *cp);
+    REQUIRE(panel.recognized);
+    CHECK(panel.start == 1366);
+    CHECK(panel.end == 1679);
+    CHECK(panel.end - panel.start == 313);
+    CHECK(panel.limit == 73);
+    // An attribute and a hidden data cell must never expose hidden text.
+    s.cells[1366].attr = 0x27;
+    CHECK_FALSE(recognize_qcmd(s, f, *cp).recognized);
+    s.cells[1366].attr = 0x24;
+    s.cells[1366].ch = 0;
+    REQUIRE(recognize_qcmd(s, f, *cp).recognized);
+    // Same panel, but cursor and metadata disagree.
+    ++s.cursor_col;
+    CHECK_FALSE(recognize_qcmd(s, f, *cp).recognized);
+}
+
+TEST_CASE("QCMD waits across partial inquiry writes before pausing for a reply") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    REQUIRE(q.start("CALL PGM(PASTETEST/INQTEST)\nDLYJOB DLY(5)", o, 0));
+    REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+    qcmd_typed(o, "CALL PGM(PASTETEST/INQTEST)");
+    REQUIRE(q.advance(o, 2) == QcmdAction::SubmitEnter);
+    ++o.input.events;
+    o.input.enter_accepted = true;
+    o.input.input_read_pending = false;
+    o.input.inhibited = true;
+    CHECK(q.advance(o, 3) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Waiting);
+    // Live log: two partial host writes before a new input read.
+    o.recognized = false;
+    for (uint64_t now : {4, 5}) {
+        ++o.input.host_epoch;
+        CHECK(q.advance(o, now) == QcmdAction::None);
+        CHECK(q.state() == QcmdState::Waiting);
+    }
+    ++o.input.host_epoch;
+    ++o.input.input_read_epoch;
+    o.input.input_read_pending = true;
+    o.input.inhibited = false;
+    o.input.cursor = o.input.field_start = 1537;
+    o.input.field_end = 1679;
+    CHECK(q.advance(o, 6) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Paused);
+    CHECK_FALSE(q.resume(o, 7));
+    CHECK(q.advance(o, 8) == QcmdAction::None);
+    CHECK(q.index() == 0);
 }
