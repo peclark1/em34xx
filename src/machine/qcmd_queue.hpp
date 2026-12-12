@@ -24,6 +24,7 @@ struct QcmdObservation {
     bool recognized = false; // exact validated QCMD layout, not title alone
     int request_level = -1;
     int command_start = -1, command_end = -1; // exclusive
+    int command_limit = 0; // optional validated maximum; 0 means field capacity minus one
     std::string_view command_text; // visible field, decoded without trailing padding
     QcmdResult result = QcmdResult::Unknown; // classifier for THIS response only
     bool typing_complete = false; // scheduler finished this request successfully
@@ -65,8 +66,8 @@ public:
             state_ != QcmdState::Stopped) return false;
         std::vector<std::string> parsed;
         if (!parse_qcmd_commands(text, parsed) || !empty_ready(o) || !timeout ||
-            parsed.front().size() >= size_t(o.command_end - o.command_start))
-            return false;
+            !fits(o, parsed.front())) return false;
+        for (const auto& command : parsed) if (!fits(o, command)) return false;
         commands_ = std::move(parsed);
         entries_.assign(commands_.size(), QcmdEntry::Queued);
         index_ = 0;
@@ -90,18 +91,18 @@ public:
     // with this observation. A failed dispatch calls cancel(), never retries.
     QcmdAction advance(const QcmdObservation& o, uint64_t now) {
         if (state_ == QcmdState::Idle || state_ == QcmdState::Complete ||
-            state_ == QcmdState::Stopped || state_ == QcmdState::Paused)
-            return QcmdAction::None;
+            state_ == QcmdState::Stopped) return QcmdAction::None;
         const auto& f = o.input;
         if (!f.supported || !f.online || f.session != session_) {
             stop("session changed or disconnected");
             return QcmdAction::None;
         }
+        if (state_ == QcmdState::Paused) return QcmdAction::None;
         if (state_ == QcmdState::Ready) {
             if (!empty_ready(o) || o.request_level != level_ ||
                 f.host_epoch != host_epoch_ || f.events != events_ ||
                 f.input_read_epoch != read_epoch_ ||
-                commands_[index_].size() >= size_t(o.command_end - o.command_start)) {
+                !fits(o, commands_[index_])) {
                 stop("QCMD is no longer ready or command is too long");
                 return QcmdAction::None;
             }
@@ -137,7 +138,7 @@ public:
         if (state_ == QcmdState::EnterPending) {
             if (f.events == events_ && now - since_ < kAckMs)
                 return QcmdAction::None;
-            if (f.events != events_ + 1 || !f.enter_accepted) {
+            if (now - since_ >= kAckMs || f.events != events_ + 1 || !f.enter_accepted) {
                 stop("Enter outcome uncertain; never retry automatically");
                 return QcmdAction::None;
             }
@@ -161,6 +162,11 @@ public:
                 f.input_read_epoch <= read_epoch_ || f.host_epoch <= host_epoch_)
                 return QcmdAction::None;
             // A fresh read is readiness, not proof of command success.
+            if (o.recognized && o.request_level == level_ && o.result == QcmdResult::Failure) {
+                entries_[index_] = QcmdEntry::Failed;
+                pause("command failed; clear retained input before resuming");
+                return QcmdAction::None;
+            }
             if (!empty_ready(o) || o.request_level != level_) {
                 pause("interactive or unrecognized screen; return to QCMD");
                 return QcmdAction::None;
@@ -195,6 +201,11 @@ public:
     }
 
 private:
+    static bool fits(const QcmdObservation& o, std::string_view command) {
+        if (o.command_end <= o.command_start) return false;
+        return command.size() < size_t(o.command_end - o.command_start) &&
+            (o.command_limit <= 0 || command.size() <= size_t(o.command_limit));
+    }
     static bool empty_ready(const QcmdObservation& o) {
         const auto& f = o.input;
         return o.recognized && o.request_level >= 0 && f.supported && f.online &&
