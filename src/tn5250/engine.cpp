@@ -973,6 +973,7 @@ void Engine::cmd_read(uint8_t cmd, uint8_t cc0, uint8_t cc1) {
         read_cmd_ = 0;
     } else {
         read_cmd_ = cmd;
+        ++input_read_epoch_;
     }
     apply_cc0(cc0);
     apply_cc1(cc1, -1);

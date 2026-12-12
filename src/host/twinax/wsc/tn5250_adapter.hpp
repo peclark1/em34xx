@@ -29,6 +29,8 @@ public:
         f.rows = session_.rows(); f.cols = session_.cols();
         f.cursor = session_.cursor_row() * f.cols + session_.cursor_col();
         f.host_epoch = session_.host_epoch();
+        f.input_read_epoch = session_.input_read_epoch();
+        f.input_read_pending = session_.input_read_pending();
         session_.paste_input_span(f.field_start, f.field_end);
         const auto field = session_.paste_field();
         f.form_start = field.start; f.form_end = field.end;

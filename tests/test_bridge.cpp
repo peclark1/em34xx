@@ -1414,3 +1414,38 @@ TEST_CASE("tn5250 bridge: a new printer session hears of a printer already out o
     REQUIRE(t.b->run_until([&] { return t.bridge->printer(1)->connected(); }, 8000));
     REQUIRE(t.b->run_until([&] { return t.sent(end_of_forms); }));
 }
+
+TEST_CASE("QCMD readiness feedback distinguishes host read requests from local input and unlocks") {
+    using namespace em34xx::tn5250;
+    tn5250_test::Host host;
+    Tn5250DisplayAdapter adapter(host.e);
+    host.write(tn5250_test::signon_stream());
+    auto f = adapter.paste_feedback();
+    REQUIRE(f.input_read_pending);
+    REQUIRE(f.input_read_epoch > 0);
+    const auto initial_read = f.input_read_epoch;
+    const auto initial_host = f.host_epoch;
+    OperatorAction a;
+    a.kind = OperatorAction::Kind::Character;
+    a.ebcdic = 0xc1;
+    adapter.operator_action(a);
+    f = adapter.paste_feedback();
+    CHECK(f.input_read_epoch == initial_read);
+    CHECK(f.host_epoch == initial_host);
+    a.kind = OperatorAction::Kind::Aid;
+    a.aid = uint8_t(Aid::Enter);
+    adapter.operator_action(a);
+    f = adapter.paste_feedback();
+    CHECK(f.enter_accepted);
+    CHECK_FALSE(f.input_read_pending);
+    CHECK(f.input_read_epoch == initial_read);
+    host.write({0x04, 0x11, 0, 8});
+    f = adapter.paste_feedback();
+    CHECK(f.host_epoch > initial_host);
+    CHECK(f.input_read_epoch == initial_read);
+    CHECK_FALSE(f.input_read_pending);
+    host.write(tn5250_test::signon_stream());
+    f = adapter.paste_feedback();
+    CHECK(f.input_read_pending);
+    CHECK(f.input_read_epoch > initial_read);
+}

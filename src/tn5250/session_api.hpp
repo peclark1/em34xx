@@ -282,6 +282,9 @@ public:
     virtual uint64_t generation() const = 0;
     // Host records are distinct from local cursor/data changes.
     virtual uint64_t host_epoch() const { return 0; }
+    // Counts new outstanding host input reads, not keyboard unlocks.
+    virtual uint64_t input_read_epoch() const { return 0; }
+    virtual bool input_read_pending() const { return false; }
     // Bounds of a safe visible overwrite field at the current cursor.
     // No data is exposed; unsupported sessions return false.
     virtual bool paste_input_span(int& start, int& end) const {

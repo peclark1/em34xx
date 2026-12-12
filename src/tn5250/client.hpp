@@ -65,6 +65,8 @@ public:
     Indicators indicators() const override { return engine_.indicators(); }
     uint64_t generation() const override { return engine_.generation(); }
     uint64_t host_epoch() const override { return engine_.host_epoch(); }
+    uint64_t input_read_epoch() const override { return engine_.input_read_epoch(); }
+    bool input_read_pending() const override { return engine_.input_read_pending(); }
     bool paste_input_span(int& start, int& end) const override {
         return engine_.paste_input_span(start, end);
     }

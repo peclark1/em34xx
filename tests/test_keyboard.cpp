@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "hw/keyboard_interface.hpp"
 #include "machine/clipboard_paste.hpp"
+#include "machine/qcmd_queue.hpp"
 #include "input/keyboard_ids.hpp"
 #include "input/set3_keyboard.hpp"
 
@@ -1030,4 +1031,145 @@ TEST_CASE("field mode remains explicit and tabs retain field navigation") {
     CHECK_FALSE(q.block());
     REQUIRE(q.start(std::string_view("A\nB")));
     CHECK(q.block());
+}
+
+namespace {
+QcmdObservation qcmd_ready() {
+    QcmdObservation o;
+    o.recognized = true;
+    o.request_level = 1;
+    o.command_start = 1200;
+    o.command_end = 1320;
+    auto& f = o.input;
+    f.supported = f.online = f.modifiers_clear = f.input_read_pending = true;
+    f.inhibited = false;
+    f.session = 7; f.host_epoch = 10; f.input_read_epoch = 3;
+    f.rows = 24; f.cols = 80;
+    f.cursor = f.field_start = o.command_start;
+    f.field_end = o.command_end;
+    return o;
+}
+void qcmd_typed(QcmdObservation& o, std::string_view text) {
+    o.command_text = text;
+    o.typing_complete = true;
+    o.input.events += text.size();
+    o.input.cursor = o.command_start + int(text.size());
+}
+void qcmd_return(QcmdObservation& o, QcmdResult result) {
+    o.command_text = {};
+    o.typing_complete = false;
+    o.input.cursor = o.command_start;
+    o.input.inhibited = false;
+    o.input.input_read_pending = true;
+    ++o.input.host_epoch;
+    ++o.input.input_read_epoch;
+    o.result = result;
+}
+}
+
+TEST_CASE("QCMD parses commands without silently changing case or joining lines") {
+    std::vector<std::string> commands;
+    REQUIRE(parse_qcmd_commands("CMD1\r\n\rCMD2\n   \nCMD3 'Mixed case'", commands));
+    CHECK(commands == std::vector<std::string>{"CMD1", "CMD2", "CMD3 'Mixed case'"});
+    for (auto invalid : {"", "   \r\n", "VALID\nBAD^", "CMD\tX", "CMD\x01"}) {
+        CHECK_FALSE(parse_qcmd_commands(invalid, commands));
+        CHECK(commands.empty());
+    }
+}
+
+TEST_CASE("QCMD requires verified typing, acknowledged Enter and fresh host input read") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    REQUIRE(q.start("CMD1\nCMD2", o, 0));
+    CHECK(q.advance(o, 1) == QcmdAction::TypeCommand);
+    CHECK(q.advance(o, 2) == QcmdAction::None);
+    qcmd_typed(o, "CMD1");
+    CHECK(q.advance(o, 3) == QcmdAction::SubmitEnter);
+    CHECK(q.advance(o, 4) == QcmdAction::None);
+    ++o.input.events;
+    o.input.enter_accepted = true;
+    o.input.input_read_pending = false;
+    o.input.inhibited = true;
+    CHECK(q.advance(o, 5) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Waiting);
+    // A host record and unlock alone are insufficient.
+    ++o.input.host_epoch;
+    o.input.inhibited = false;
+    CHECK(q.advance(o, 6) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Waiting);
+    qcmd_return(o, QcmdResult::Success);
+    CHECK(q.advance(o, 7) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Ready);
+    CHECK(q.advance(o, 8) == QcmdAction::TypeCommand);
+    qcmd_typed(o, "CMD2");
+    CHECK(q.advance(o, 9) == QcmdAction::SubmitEnter);
+    // Fast host: the lock transition is not visible to the scheduler.
+    ++o.input.events;
+    o.input.enter_accepted = true;
+    qcmd_return(o, QcmdResult::Success);
+    CHECK(q.advance(o, 10) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Complete);
+    CHECK(q.entries()[0] == QcmdEntry::Returned);
+    CHECK(q.entries()[1] == QcmdEntry::Returned);
+}
+
+TEST_CASE("QCMD stops before Enter on stale layout or mismatched typed text") {
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        QcmdQueue q;
+        auto o = qcmd_ready();
+        REQUIRE(q.start("CMD1", o, 0));
+        REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+        qcmd_typed(o, scenario == 0 ? "CMDX" : "CMD1");
+        if (scenario == 1) ++o.input.host_epoch;
+        if (scenario == 2) ++o.input.session;
+        if (scenario == 3) ++o.request_level;
+        CHECK(q.advance(o, 2) == QcmdAction::None);
+        CHECK(q.state() == QcmdState::Stopped);
+    }
+}
+
+TEST_CASE("QCMD pauses on failure, ambiguity or interactive screen and never repeats Enter") {
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        QcmdQueue q;
+        auto o = qcmd_ready();
+        REQUIRE(q.start("CMD1\nCMD2", o, 0));
+        REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+        qcmd_typed(o, "CMD1");
+        REQUIRE(q.advance(o, 2) == QcmdAction::SubmitEnter);
+        ++o.input.events;
+        o.input.enter_accepted = true;
+        qcmd_return(o, scenario == 0 ? QcmdResult::Failure : QcmdResult::Unknown);
+        if (scenario == 2) o.recognized = false;
+        CHECK(q.advance(o, 3) == QcmdAction::None);
+        CHECK(q.state() == QcmdState::Paused);
+        CHECK(q.advance(o, 4) == QcmdAction::None);
+        if (scenario == 2) {
+            CHECK_FALSE(q.resume(o, 5));
+            o.recognized = true;
+            qcmd_return(o, QcmdResult::Unknown);
+        }
+        REQUIRE(q.resume(o, 6));
+        CHECK(q.index() == 1);
+        CHECK(q.advance(o, 7) == QcmdAction::TypeCommand);
+    }
+}
+
+TEST_CASE("QCMD refuses ambiguous start and never retries an uncertain submission") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    o.input.input_read_pending = false;
+    CHECK_FALSE(q.start("CMD1", o, 0));
+    o = qcmd_ready();
+    o.command_text = "OLD";
+    CHECK_FALSE(q.start("CMD1", o, 0));
+    o = qcmd_ready();
+    REQUIRE(q.start("CMD1\nCMD2", o, 0));
+    REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+    qcmd_typed(o, "CMD1");
+    REQUIRE(q.advance(o, 2) == QcmdAction::SubmitEnter);
+    CHECK(q.advance(o, 2 + QcmdQueue::kAckMs) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Stopped);
+    CHECK(q.entries()[0] == QcmdEntry::SubmissionUnknown);
+    CHECK_FALSE(q.resume(o, 6000));
+    CHECK(q.advance(o, 6001) == QcmdAction::None);
 }
