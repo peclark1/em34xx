@@ -31,8 +31,8 @@ telnet::Connection::Options session_options() {
 
 } // namespace
 
-Client::Client(TelnetConfig cfg, TransportFactory factory)
-    : conn_(cfg, settings_for(cfg), session_options(), std::move(factory)) {
+Client::Client(TelnetConfig cfg, TransportFactory factory, int alt_rows, int alt_cols)
+    : conn_(cfg, settings_for(cfg), session_options(), std::move(factory)), engine_(alt_rows, alt_cols) {
     telnet::Connection::Hooks hooks;
     hooks.on_transparent = [this](const telnet::TelnetCodec& codec) { return transparent(codec); };
     hooks.on_record = [this](std::vector<uint8_t>& rec) { return record(rec); };

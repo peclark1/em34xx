@@ -119,3 +119,51 @@ TEST_CASE("TN3270 client negotiates, applies a write, answers a query and sends 
     }));
     client.stop();
 }
+
+TEST_CASE("TN3270 model 4 advertises 43x80 and accepts writes beyond row 24") {
+    Wire wire;
+    TelnetConfig cfg;
+    cfg.host = "host.example";
+    cfg.terminal_type = "IBM-3279-4-E";
+    tn3270::Client client(cfg, [&](std::string&) { return std::make_unique<WireTransport>(wire); }, 43, 80);
+    std::string err;
+    REQUIRE(client.start(err));
+    host_send(wire, {IAC, DO, OPT_TTYPE, IAC, SB, OPT_TTYPE, TT_SEND, IAC, SE, IAC, DO, OPT_BINARY, IAC, WILL,
+                     OPT_BINARY, IAC, DO, OPT_EOR, IAC, WILL, OPT_EOR});
+    REQUIRE(wait_for([&] { return client.state() == tn3270::ConnState::Ready; }));
+    {
+        std::lock_guard<std::mutex> g(wire.mu);
+        const std::string tt = "IBM-3279-4-E";
+        std::vector<uint8_t> is{IAC, SB, OPT_TTYPE, TT_IS};
+        is.insert(is.end(), tt.begin(), tt.end());
+        CHECK(contains(wire.from_client, is));
+    }
+    // Query must describe the alternate usable area and implicit partition,
+    // even before the host switches from the standard 24x80 presentation space.
+    CHECK(client.engine().rows() == 24);
+    host_send(wire, {0xF3, 0x00, 0x05, 0x01, IAC, IAC, 0x02, IAC, EOR});
+    REQUIRE(wait_for([&] {
+        client.pump();
+        std::lock_guard<std::mutex> g(wire.mu);
+        return contains(wire.from_client, {0x81, 0x81, 0x01, 0x00, 0x00, 80, 0x00, 43}) &&
+               contains(wire.from_client, {0x81, 0xA6, 0x00, 0x00, 0x0B, 0x01, 0x00, 0x00, 80, 0x00, 24,
+                                           0x00, 80, 0x00, 43});
+    }));
+    // Erase/Write Alternate and SBA on the final row; ordinary EW still
+    // returns to model-2 geometry.
+    const int addr = 42 * 80;
+    uint8_t b1, b2;
+    tn3270::encode_address(addr, b1, b2);
+    host_send(wire, {0x7E, 0x02, 0x11, b1, b2, 0xC1, IAC, EOR});
+    REQUIRE(wait_for([&] {
+        client.pump();
+        return client.engine().rows() == 43;
+    }));
+    CHECK(client.engine().cell(addr).ch == 0xC1);
+    host_send(wire, {0xF5, 0x02, IAC, EOR});
+    REQUIRE(wait_for([&] {
+        client.pump();
+        return client.engine().rows() == 24;
+    }));
+    client.stop();
+}

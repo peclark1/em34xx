@@ -13,6 +13,38 @@
 
 using namespace em34xx;
 
+namespace {
+// Answers the controller as a terminal with the given ID and feature 7,
+// until it has completed identification and loaded its control byte.
+bool identify(CutController& cut, uint64_t& t, uint8_t id, uint8_t eab) {
+    for (int i = 0; i < 2000; ++i) {
+        t += 4'000'000;
+        cut.advance(t);
+        CoaxMessage msg;
+        if (!cut.to_terminal(msg)) continue;
+        const CoaxWord w = msg.front();
+        const uint8_t c = w.byte();
+        if (w.bits == CoaxWord::command(0x01).bits) cut.from_terminal({CoaxWord::turnaround()});
+        else if (w.bits == CoaxWord::command(0x02).bits) {
+            cut.from_terminal({CoaxWord::turnaround()});
+            // The next poll gets the power-on-reset status.
+            t += 4'000'000;
+            cut.advance(t);
+            CoaxMessage p;
+            if (cut.to_terminal(p)) cut.from_terminal({CoaxWord{uint16_t(0x02 << 2 | 2)}});
+        } else if (w.bits == CoaxWord::command(0x09).bits) cut.from_terminal({CoaxWord::data(id)});
+        else if ((c & 0x0F) == 0x07 && w.is_command())
+            cut.from_terminal({CoaxWord::data((c >> 4) == 7 ? eab : 0x00)});
+        else {
+            cut.from_terminal({CoaxWord::turnaround()});
+            if (w.bits == CoaxWord::command(0x0A).bits) return true;   // load control: running
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 TEST_CASE("3483 on coax: set-3 key bytes with F0 breaks, Shift releases Caps Lock") {
     // The 3483 forwards its keyboard's bytes: Shift 12 ... F0 12, Caps
     // Lock 14 ... F0 14 [observed]. Typing after a released Shift or a
@@ -121,43 +153,15 @@ TEST_CASE("CUT controller: feature 79 is an EAB with colour, 78 one without") {
     // terminal that replaces another.
     CutController cut(nullptr);
     uint64_t t = 0;
-    // Answers the controller's messages as a terminal with `eab` at feature
-    // address 7 would, until it is running.
-    auto identify = [&](uint8_t eab) {
-        for (int i = 0; i < 2000; ++i) {
-            t += 4'000'000;
-            cut.advance(t);
-            CoaxMessage msg;
-            if (!cut.to_terminal(msg)) continue;
-            const CoaxWord w = msg.front();
-            const uint8_t c = w.byte();
-            if (w.bits == CoaxWord::command(0x01).bits) cut.from_terminal({CoaxWord::turnaround()});
-            else if (w.bits == CoaxWord::command(0x02).bits) {
-                cut.from_terminal({CoaxWord::turnaround()});
-                // The next poll gets the power-on-reset status.
-                t += 4'000'000;
-                cut.advance(t);
-                CoaxMessage p;
-                if (cut.to_terminal(p)) cut.from_terminal({CoaxWord{uint16_t(0x02 << 2 | 2)}});
-            } else if (w.bits == CoaxWord::command(0x09).bits) cut.from_terminal({CoaxWord::data(0x04)});
-            else if ((c & 0x0F) == 0x07 && w.is_command())
-                cut.from_terminal({CoaxWord::data((c >> 4) == 7 ? eab : 0x00)});
-            else {
-                cut.from_terminal({CoaxWord::turnaround()});
-                if (w.bits == CoaxWord::command(0x0A).bits) return true;   // load control: running
-            }
-        }
-        return false;
-    };
-    REQUIRE(identify(0x79));
+    REQUIRE(identify(cut, t, 0x04, 0x79));
     CHECK(cut.has_eab());
     CHECK(cut.has_eab_colour());
     cut.terminal_reset();
-    REQUIRE(identify(0x78));
+    REQUIRE(identify(cut, t, 0x04, 0x78));
     CHECK(cut.has_eab());
     CHECK_FALSE(cut.has_eab_colour());
     cut.terminal_reset();
-    REQUIRE(identify(0x00));
+    REQUIRE(identify(cut, t, 0x04, 0x00));
     CHECK_FALSE(cut.has_eab());
 }
 
@@ -177,18 +181,21 @@ TEST_CASE("CUT controller: a session the host closes is opened again; a hold las
     TelnetConfig cfg;
     cfg.host = "host.example";
     cfg.tls = true;
-    CutController::ClientFactory make = [cfg] {
+    CutController::ClientFactory make = [](const TelnetConfig& cfg, int rows, int cols) {
         return std::make_unique<tn3270::Client>(
-            cfg, [](std::string&) { return std::unique_ptr<telnet::Transport>(new ClosingTransport); });
+            cfg, [](std::string&) { return std::unique_ptr<telnet::Transport>(new ClosingTransport); }, rows, cols);
     };
     SessionCycleOptions opt;
     opt.reconnect_min_ms = 1;
     opt.reconnect_max_ms = 1;
     CutController cut(make, cfg, opt);
     CHECK(cut.bridges_sessions());
+    uint64_t t = 0;
+    CHECK(cut.sessions_started() == 0);
+    REQUIRE(identify(cut, t, 0x04, 0x79));
     auto run_until = [&](const std::function<bool()>& done) {
         for (int i = 0; i < 400 && !done(); ++i) {
-            cut.advance(0);
+            cut.advance(t += 4'000'000);
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         return done();
@@ -204,5 +211,66 @@ TEST_CASE("CUT controller: a session the host closes is opened again; a hold las
     CHECK(cut.sessions_started() == held_at);
     CHECK(cut.session_status()[0].held);
     cut.terminal_reset();                            // lifts the hold
+    REQUIRE(identify(cut, t, 0x04, 0x79));
     CHECK(run_until([&] { return cut.sessions_started() > held_at; }));
+}
+
+
+TEST_CASE("CUT controller negotiates the detected screen model before opening each TN3270 session") {
+    TelnetConfig cfg;
+    cfg.host = "host.example";
+    struct Geometry {
+        uint8_t id;
+        int rows, cols;
+        const char* type;
+    };
+    const Geometry models[] = {{0x04, 24, 80, "IBM-3279-2-E"}, {0x06, 32, 80, "IBM-3279-3-E"},
+                               {0x0E, 43, 80, "IBM-3279-4-E"}, {0x0C, 27, 132, "IBM-3279-5-E"}};
+    unsigned opened = 0;
+    CutController::ClientFactory make = [&](const TelnetConfig& actual, int rows, int cols) {
+        REQUIRE(opened < 4);
+        const Geometry& m = models[opened++];
+        CHECK(actual.terminal_type == m.type);
+        CHECK(rows == m.rows);
+        CHECK(cols == m.cols);
+        return std::make_unique<tn3270::Client>(
+            actual, [](std::string&) { return std::make_unique<ClosingTransport>(); }, rows, cols);
+    };
+    SessionCycleOptions opt;
+    opt.reconnect = false;
+    CutController cut(make, cfg, opt);
+    uint64_t t = 0;
+    cut.advance(t);
+    CHECK(opened == 0);   // no host connection while the firmware is booting
+    for (const auto& m : models) {
+        CAPTURE(m.id);
+        REQUIRE(identify(cut, t, m.id, 0x79));
+        CHECK(cut.rows() == m.rows);
+        cut.terminal_reset();
+        cut.advance(t += 4'000'000);
+    }
+    CHECK(opened == 4);
+}
+
+TEST_CASE("CUT controller preserves a terminal type override and the monochrome variant") {
+    const auto run = [](const std::string& override_type, const std::string& expected) {
+        TelnetConfig cfg;
+        cfg.host = "host.example";
+        cfg.terminal_type = override_type;
+        bool opened = false;
+        CutController::ClientFactory make = [&](const TelnetConfig& actual, int rows, int cols) {
+            CHECK(actual.terminal_type == expected);
+            CHECK(rows == 43);
+            CHECK(cols == 80);
+            opened = true;
+            return std::make_unique<tn3270::Client>(
+                actual, [](std::string&) { return std::make_unique<ClosingTransport>(); }, rows, cols);
+        };
+        CutController cut(make, cfg, SessionCycleOptions(), "IBM-3278-2-E");
+        uint64_t t = 0;
+        REQUIRE(identify(cut, t, 0x0E, 0x78));
+        CHECK(opened);
+    };
+    run("", "IBM-3278-4-E");
+    run("IBM-3279-4-E", "IBM-3279-4-E");
 }

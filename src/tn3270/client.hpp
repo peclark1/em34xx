@@ -37,7 +37,8 @@ public:
     static constexpr size_t kMaxLogLines = telnet::Connection::kMaxLogLines;
     static constexpr const char* kDefaultTerminalType = "IBM-3279-2-E";
 
-    explicit Client(TelnetConfig cfg, TransportFactory factory = nullptr);
+    explicit Client(TelnetConfig cfg, TransportFactory factory = nullptr,
+                    int alt_rows = 24, int alt_cols = 80);
     ~Client();
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
