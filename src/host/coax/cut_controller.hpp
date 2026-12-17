@@ -51,15 +51,16 @@ struct CoaxKey {
 
 class CutController : public CoaxHost {
 public:
-    // A new, unstarted client for each session (configured, with its TLS
-    // trust handler).
-    using ClientFactory = std::function<std::unique_ptr<tn3270::Client>()>;
+    // A new, unstarted client for each session, with the identified
+    // terminal type and alternate screen size.
+    using ClientFactory = std::function<std::unique_ptr<tn3270::Client>(const TelnetConfig&, int, int)>;
 
     // `make` null runs the controller without a host (the terminal is
     // identified and shown a blank screen). `cfg` is the session's endpoint,
     // for the status.
     explicit CutController(ClientFactory make, TelnetConfig cfg = TelnetConfig(),
-                           SessionCycleOptions cycle = SessionCycleOptions());
+                           SessionCycleOptions cycle = SessionCycleOptions(),
+                           std::string default_type = tn3270::Client::kDefaultTerminalType);
     ~CutController() override;
 
     const char* kind() const override { return "tn3270"; }
@@ -102,11 +103,13 @@ private:
     void keystroke(uint8_t code);
     void paint();
     void paint_status();
+    int screen_address(int addr) const;
     uint8_t display_byte(int addr) const;
     uint8_t eab_byte(int addr) const;
 
     ClientFactory make_;
     TelnetConfig cfg_;
+    std::string default_type_;
     std::unique_ptr<tn3270::Client> session_;
     SessionCycle cycle_;
     bool held_ = false;             // closed until the terminal is reset
@@ -127,7 +130,7 @@ private:
     uint64_t next_poll_ = 0;
     unsigned silent_ = 0;           // transmissions in a row without an answer
     int feature_addr_ = 2;          // READ FEATURE ID probe in progress
-    int rows_ = 24, cols_ = 80;
+    int model_ = 2, rows_ = 24, cols_ = 80;
     bool eab_ = false, eab_colour_ = false;
     // What the terminal's buffer holds (address 0 = status line).
     std::vector<uint8_t> shown_, shown_eab_;

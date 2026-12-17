@@ -17,6 +17,13 @@ firmware reads, the ROM set, and what the unit announces to its host.
 `em34xx --list-models` prints the same from the code (`ModelInfo::variants`
 in `src/machine/model_info.hpp`, filled in by each model).
 
+For the coax variants the table lists the default model-2 terminal type.
+The CUT controller identifies the firmware's selected screen model before
+connecting, then updates the model digit in the default TN3270 type and
+uses the same alternate screen size in the data stream (see
+[3483 bring-up](bringup-3483.md)). Explicit terminal-type overrides remain
+available.
+
 The 3483's straps byte is the code its monitor's sense lines give (`44`,
 the colour class; `--straps 51` selects the monochrome class). Its
 hardware and bring-up state are in `docs/bringup-3483.md`.

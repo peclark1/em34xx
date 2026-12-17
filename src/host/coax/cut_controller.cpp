@@ -31,12 +31,12 @@ constexpr int kStatusCells = 80;
 
 // Terminal ID bits 3-1: the screen model [documented; observed: the 3483
 // reports 04/06/0E/0C for models 2/3/4/5].
-int rows_for_terminal_id(uint8_t id) {
+int model_for_terminal_id(uint8_t id) {
     switch ((id >> 1) & 7) {
-    case 3: return 32;
-    case 7: return 43;
-    case 6: return 27;
-    default: return 24;
+    case 3: return 3;
+    case 7: return 4;
+    case 6: return 5;
+    default: return 2;
     }
 }
 
@@ -57,16 +57,13 @@ uint8_t eab_for(uint8_t highlight, uint8_t colour, uint8_t charset) {
 
 } // namespace
 
-CutController::CutController(ClientFactory make, TelnetConfig cfg, SessionCycleOptions cycle)
-    : make_(std::move(make)), cfg_(std::move(cfg)),
+CutController::CutController(ClientFactory make, TelnetConfig cfg, SessionCycleOptions cycle,
+                             std::string default_type)
+    : make_(std::move(make)), cfg_(std::move(cfg)), default_type_(std::move(default_type)),
       cycle_(SessionCycle::Hooks{[this] { return phase(); }, [this] { open_session(); }, [this] { close_session(); },
                                  [this] { return session_ ? session_->last_error() : std::string(); }, "coax"},
              cycle) {
     keys_.set_shift_releases_lock(true);
-    if (make_) {
-        session_ = make_();
-        cycle_.tick();   // connect now
-    }
 }
 
 CutController::~CutController() {
@@ -88,20 +85,30 @@ SessionPhase CutController::phase() const {
 // new screen; the terminal's buffer is painted again from it.
 void CutController::close_session() {
     if (session_) session_->stop();
-    session_ = make_ ? make_() : nullptr;
+    session_.reset();
     painted_gen_ = ~0ull;
     shown_cursor_ = -1;
 }
 
 void CutController::open_session() {
-    if (!session_ || session_->state() != tn3270::ConnState::Idle) close_session();
+    close_session();
+    TelnetConfig cfg = cfg_;
+    if (cfg.terminal_type.empty()) {
+        cfg.terminal_type = default_type_;
+        // The variant supplies the colour/monochrome model-2 identity;
+        // the terminal's ID supplies the actual screen model.
+        if (cfg.terminal_type == "IBM-3278-2-E" || cfg.terminal_type == "IBM-3279-2-E")
+            cfg.terminal_type[9] = char('0' + model_);
+    }
+    session_ = make_(cfg, rows_, cols_);
     if (!session_) return;
     held_ = false;
-    LOG_INFO("coax", "connecting to %s:%u%s, terminal type %s, device %s", cfg_.host.c_str(), cfg_.port,
-             cfg_.tls ? " (TLS)" : "", cfg_.terminal_type.c_str(),
-             cfg_.device_name.empty() ? "(host assigned)" : cfg_.device_name.c_str());
+    LOG_INFO("coax", "connecting to %s:%u%s, terminal type %s, alternate screen %dx%d, device %s", cfg.host.c_str(),
+             cfg.port, cfg.tls ? " (TLS)" : "", cfg.terminal_type.c_str(), rows_, cols_,
+             cfg.device_name.empty() ? "(host assigned)" : cfg.device_name.c_str());
     std::string error;
     if (!session_->start(error)) LOG_ERROR("coax", "%s", error.c_str());
+    cycle_.terminal_on_line();
 }
 
 bool CutController::disconnect_station(unsigned address) {
@@ -135,11 +142,13 @@ void CutController::terminal_reset() {
 void CutController::on_line() {
     phase_ = Phase::Running;
     queue({cmd(kLoadControl), data(0x00)});   // cursor shown, display on
-    if (make_) cycle_.terminal_on_line();
 }
 
 void CutController::start_identify() {
     phase_ = Phase::Identify;
+    model_ = 2;
+    rows_ = 24;
+    cols_ = 80;
     eab_ = eab_colour_ = false;   // another terminal may have come on line
     queue({cmd(kReadTerminalId)}, Sent::TerminalId);
     feature_addr_ = 2;
@@ -148,7 +157,12 @@ void CutController::start_identify() {
 
 void CutController::advance(uint64_t emu_ns) {
     now_ = emu_ns;
-    if (make_) cycle_.tick();
+    // Negotiate only after the coax terminal has identified its screen.
+    // If it left the line, end the old session before identifying it again.
+    if (make_) {
+        if (phase_ == Phase::Running) cycle_.tick();
+        else if (session_) cycle_.terminal_reset();
+    }
     if (session_) session_->pump();
     if (phase_ == Phase::Running && out_.empty() && !waiting_) paint();
 }
@@ -186,7 +200,6 @@ void CutController::no_response() {
         LOG_INFO("coax", "terminal stopped answering; starting over");
         // The terminal left the line: the session it was using is over (at
         // the next tick), and it meets a new one when it comes back.
-        if (make_) cycle_.terminal_off_line();
         restart();
     }
 }
@@ -232,8 +245,10 @@ void CutController::from_terminal(const CoaxMessage& msg) {
     }
     case Sent::TerminalId:
         if (!w.is_command()) {
-            rows_ = rows_for_terminal_id(w.byte());
-            LOG_INFO("coax", "terminal ID %02X (%d rows)", w.byte(), rows_);
+            model_ = model_for_terminal_id(w.byte());
+            rows_ = model_ == 3 ? 32 : model_ == 4 ? 43 : model_ == 5 ? 27 : 24;
+            cols_ = model_ == 5 ? 132 : 80;
+            LOG_INFO("coax", "terminal ID %02X (%dx%d)", w.byte(), rows_, cols_);
         }
         return;
     case Sent::FeatureId:
@@ -367,12 +382,20 @@ void CutController::keystroke(uint8_t code) {
     }
 }
 
+// Map a cell in the physical display to the current 3270 presentation
+// space. A model 5 can also receive a primary 24x80 Erase/Write.
+int CutController::screen_address(int addr) const {
+    const auto& e = session_->engine();
+    const int row = (addr - kStatusCells) / cols_, col = (addr - kStatusCells) % cols_;
+    return row < e.rows() && col < e.cols() ? row * e.cols() + col : -1;
+}
+
 uint8_t CutController::display_byte(int addr) const {
     if (addr < kStatusCells) return addr < int(status_.size()) ? uint8_t(status_[size_t(addr)]) : 0;
     if (!session_) return 0;
     const tn3270::Engine& e = session_->engine();
-    const int i = addr - kStatusCells;
-    if (i >= e.size()) return 0;
+    const int i = screen_address(addr);
+    if (i < 0) return 0;
     const tn3270::Cell& c = e.cell(i);
     return c.fa ? tn3270::display_field_attribute(c.ch) : tn3270::ebcdic_to_display(c.ch);
 }
@@ -380,8 +403,8 @@ uint8_t CutController::display_byte(int addr) const {
 uint8_t CutController::eab_byte(int addr) const {
     if (addr < kStatusCells || !session_) return 0;
     const tn3270::Engine& e = session_->engine();
-    const int i = addr - kStatusCells;
-    if (i >= e.size()) return 0;
+    const int i = screen_address(addr);
+    if (i < 0) return 0;
     const tn3270::Cell& c = e.cell(i);
     // Highlighting and character set only on a monochrome buffer.
     return eab_for(c.highlight, eab_colour_ ? c.colour : 0, c.charset);
@@ -458,7 +481,11 @@ void CutController::paint() {
         a = end;
     }
     // The cursor: a CUT terminal shows it at its address counter.
-    const int cursor = kStatusCells + (session_ ? session_->engine().cursor() : 0);
+    int cursor = kStatusCells;
+    if (session_) {
+        const auto& e = session_->engine();
+        cursor += (e.cursor() / e.cols()) * cols_ + e.cursor() % e.cols();
+    }
     queue({cmd(kLacHi), data(uint8_t(cursor >> 8))});
     queue({cmd(kLacLo), data(uint8_t(cursor))});
     shown_cursor_ = cursor;

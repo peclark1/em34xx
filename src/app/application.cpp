@@ -319,16 +319,15 @@ bool Application::build_machine() {
         }
         // The variant's type (a monochrome 3472 is a 3278, a colour 3483 a
         // 3279) unless the configuration names one.
-        TelnetConfig cfg = tn;
-        if (cfg.terminal_type.empty()) cfg.terminal_type = bridge_variant->load()->tn5250_type;
         auto ask = trust->for_new_bridge();
-        // A new client for every session (the controller reconnects).
-        CutController::ClientFactory make = [cfg, ask]() {
-            auto session = std::make_unique<tn3270::Client>(cfg);
+        // The controller identifies the terminal before creating a session.
+        CutController::ClientFactory make = [ask](const TelnetConfig& cfg, int rows, int cols) {
+            auto session = std::make_unique<tn3270::Client>(cfg, nullptr, rows, cols);
             if (ask) session->set_tls_trust_handler(ask);
             return session;
         };
-        return std::make_unique<CutController>(std::move(make), cfg);
+        return std::make_unique<CutController>(std::move(make), tn, SessionCycleOptions(),
+                                               bridge_variant->load()->tn5250_type);
     };
     // The controller for the model's line.
     std::unique_ptr<LineHost> host;

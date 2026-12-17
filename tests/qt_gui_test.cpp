@@ -833,6 +833,14 @@ int main(int argc, char** argv) {
                      if (list->item(i)->text() == QStringLiteral("Mainframe")) list->setCurrentRow(i);
                  return click(d, "Connect");
              }},
+            // A first boot with an empty battery-backed RAM: POST stops at its
+            // setup check (test 10) until Reset (docs/bringup-3483.md).
+            {"POST reaches its setup check", wait_ms(15000), 30000},
+            {"Reset continues",
+             [] {
+                 shot(main_window(), "tn3270-post");
+                 return toolbar("Reset");
+             }},
             {"one session, connected, plain telnet",
              [connected] {
                  if (!connected()) return false;
@@ -843,14 +851,6 @@ int main(int argc, char** argv) {
              },
              90000},
             {"the host's screen is written", [] { return host.connections() == 1 && host.received(1, {0xFF, 0xFA, 24, 0}); }},
-            // A first boot with an empty battery-backed RAM: POST stops at its
-            // setup check (test 10) until Reset (docs/bringup-3483.md).
-            {"POST reaches its setup check", wait_ms(15000), 30000},
-            {"Reset continues",
-             [] {
-                 shot(main_window(), "tn3270-post");
-                 return toolbar("Reset");
-             }},
             {"the controller writes the host's screen", wait_ms(20000), 40000},
             {"the screen before typing",
              [] {
