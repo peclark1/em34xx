@@ -361,11 +361,11 @@ fields. The shortcut is local to the application.
 Paste accepts up to 4096 characters for the US terminal keyboard layout.
 The actual emulated keyboard ID must identify a US keyboard; other layouts
 are rejected. Trailing CR and LF characters are discarded as before.
-On a single TN5250 display session, multiline text without tabs defaults
+On TN3270 and single-display TN5250 sessions, multiline text without tabs defaults
 to **column-aligned block paste**: each line starts at the original
 cursor column on the next screen row. Confirmed physical cursor keys
-perform the movement. A single line of tab-separated text selects
-field navigation. Edit > Paste Fields (also in the context menu) explicitly
+perform the movement. On single-display TN5250, a single line of
+tab-separated text selects field navigation. Edit > Paste Fields (also in the context menu) explicitly
 selects field-aware form paste. Tab selects the next input field; New
 Line selects the next row's first input field. If the last character
 already advanced there, the separator is consumed without another key.
@@ -391,10 +391,11 @@ and verifies the expected destination on every stroke. It stops on
 unsupported fields (including auto-enter, forward-edge-trigger, signed
 numeric, field-exit-required and right-adjusted fields), unexpected host
 records or backward navigation with values remaining. Ordinary single-line
-paste retains its original automatic field advance/auto-enter behavior. This does not insert SEU source rows, scroll
-pages or submit a list of commands. Multi-line and tab paste are refused
-when adaptive TN5250 feedback is unavailable, including raw links,
-multiple displays and 3270. Single-line paste retains its existing fallback.
+paste retains its original automatic field advance/auto-enter behavior. Block paste uses the existing editable rows in SEU or ISPF. It stops at
+the bottom of the displayed rows, and submitting edits remains a manual
+step. TN3270 block paste requires visible alphanumeric fields and stops
+if the host updates the screen. Raw links and multiple-display sessions
+retain the timed single-line paste path.
 
 **Logical NOT is not caret.** In the currently emulated US keyboard
 mapping, Shift+6 enters the IBM logical NOT sign (`¬`, U+00AC, CCSID 37
@@ -404,12 +405,12 @@ substituting NOT. Direct Unicode NOT paste is not yet implemented.
 
 The shared machine scheduler types through terminal keyboard positions and
 explicit Shift via the existing set-3 keyboard model, independent of custom
-host keymap rules. On a single TN5250 display session, it waits for the
-actual data-key or navigation-key acceptance result, checks the physical key position and
-Shift state, then waits for keyboard bytes and controller modifiers to
+host keymap rules. TN3270 block paste and single-display TN5250 paste
+wait for actual data-key or navigation-key acceptance, check the physical key position and
+Shift state, then wait for keyboard bytes and controller modifiers to
 clear. Only one character is outstanding. The controller's normal poll
-schedule is unchanged. Other line types and multi-display
-configurations retain a 40 ms timed fallback (now in emulated time).
+schedule is unchanged. TN3270 single-line paste, other line types and
+multi-display configurations retain the 40 ms timed fallback.
 This is keyboard emulation, not direct screen or host-memory editing:
 normal field protection, keyboard inhibit and cursor movement still apply.
 If input is inhibited, the session changes, a stroke is rejected or cannot

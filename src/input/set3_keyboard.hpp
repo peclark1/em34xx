@@ -72,6 +72,8 @@ public:
 
     // Host key from the front end.
     void host_key(const HostKeyEvent& ev) override;
+    bool paste_idle() const override { return scanning() && !has_output(); }
+    uint8_t paste_position(uint32_t hid) const override { return hid_to_set3(type_, hid); }
     bool paste_key(uint32_t hid, bool shift) override;
 
     bool terminal_key(const std::string& function, bool pressed) override;

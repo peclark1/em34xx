@@ -94,6 +94,17 @@ uint8_t Engine::field_attr(int addr) const {
     return f < 0 ? 0 : buf_[size_t(f)].ch;
 }
 
+std::pair<int, int> Engine::block_paste_span() const {
+    const int attr = field_start(cursor_);
+    if (attr < 0) return {0, size()};
+    const uint8_t fa = cell(attr).ch;
+    if (attr == cursor_ || fa_protected(fa) || fa_nondisplay(fa) || fa_numeric(fa))
+        return {-1, -1};
+    int end = cursor_ + 1;
+    while (end < size() && !cell(end).fa) ++end;
+    return {attr < cursor_ ? attr + 1 : 0, end};
+}
+
 int Engine::next_unprotected(int from) const {
     // The first character position of the next unprotected field after
     // `from` (wrapping), or -1.
@@ -142,6 +153,7 @@ void Engine::process(const std::vector<uint8_t>& rec, std::vector<std::vector<ui
     else if (is_read_modified(cmd)) read_modified(last_aid_, false, out);
     else if (is_read_modified_all(cmd)) read_modified(last_aid_, true, out);
     else if (is_erase_all_unprotected(cmd)) {
+        ++host_epoch_;
         int first = -1;
         for (int a = 0; a < size(); ++a) {
             const uint8_t fa = field_attr(a);
@@ -163,6 +175,7 @@ void Engine::process(const std::vector<uint8_t>& rec, std::vector<std::vector<ui
 }
 
 void Engine::write(const uint8_t* p, size_t n, bool erase_first, int rows, int cols) {
+    ++host_epoch_;
     if (erase_first) erase(rows, cols);
     if (n == 0) return;
     const uint8_t wcc = p[0];

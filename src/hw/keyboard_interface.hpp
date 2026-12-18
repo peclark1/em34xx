@@ -54,7 +54,7 @@ public:
     bool paste_idle() const override {
         // The firmware may hold the line between reads. A queued stroke
         // can wait for release; never mistake line inhibit for lost input.
-        return kbd_.scanning() && !kbd_.has_output() && !rx_full_ && !rx_active_ &&
+        return kbd_.paste_idle() && !rx_full_ && !rx_active_ &&
                !tx_done_ && !tx_loaded_ && !tx_left_;
     }
     bool paste_newline(uint32_t& hid, bool& shift) const override {
@@ -63,7 +63,7 @@ public:
         shift = enhanced;
         return true;
     }
-    uint8_t paste_position(uint32_t hid) const override { return Set3Keyboard::hid_to_set3(kbd_.type(), hid); }
+    uint8_t paste_position(uint32_t hid) const override { return kbd_.paste_position(hid); }
     bool terminal_key(const std::string& function, bool pressed) override {
         return kbd_.terminal_key(function, pressed);
     }

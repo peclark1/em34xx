@@ -365,6 +365,27 @@ bool CutController::decode_key(uint8_t code, CoaxKey& out) {
     return true;
 }
 
+PasteFeedback CutController::paste_feedback() const {
+    PasteFeedback f = paste_feedback_;
+    f.supported = bool(make_);
+    f.block_only = true;
+    f.online = terminal_ready() && phase() == SessionPhase::Ready;
+    f.session = sessions_started();
+    f.modifiers_clear = !keys_.shift() && !keys_.alt() && !break_next_;
+    if (f.online) {
+        const auto& e = session_->engine();
+        f.inhibited = e.keyboard_locked() || e.operator_error() || e.insert_mode() || keys_.caps_lock();
+        f.rows = e.rows();
+        f.cols = e.cols();
+        f.cursor = e.cursor();
+        f.host_epoch = e.host_epoch();
+        const auto [start, end] = e.block_paste_span();
+        f.field_start = start;
+        f.field_end = end;
+    }
+    return f;
+}
+
 void CutController::keystroke(uint8_t code) {
     CoaxKey k;
     if (!decode_key(code, k)) return;
@@ -372,9 +393,31 @@ void CutController::keystroke(uint8_t code) {
     static const char* const kKind[] = {"none", "character", "key", "aid", "attn", "sysreq"};
     LOG_TRACE("coax", "key %02X -> %s", code, kKind[int(k.kind)]);  // traced: keys include passwords
     if (!session_ || session_->state() != tn3270::ConnState::Ready) return;
+    auto& f = paste_feedback_;
+    ++f.events;
+    f.position = k.position;
+    f.shift = keys_.shift();
+    f.action = PasteAction::Other;
+    f.accepted = false;
     switch (k.kind) {
-    case Kind::Character: session_->type(k.ebcdic); break;
-    case Kind::Key: session_->key(k.key); break;
+    case Kind::Character:
+        f.action = PasteAction::Character;
+        f.accepted = session_->type(k.ebcdic) && !keys_.alt();
+        break;
+    case Kind::Key: {
+        using tn3270::Key;
+        const int before = session_->engine().cursor();
+        session_->key(k.key);
+        switch (k.key) {
+        case Key::Left: f.action = PasteAction::Left; break;
+        case Key::Right: f.action = PasteAction::Right; break;
+        case Key::Down: f.action = PasteAction::Down; break;
+        default: break;
+        }
+        f.accepted = f.action != PasteAction::Other && !keys_.alt() &&
+                     session_->engine().cursor() != before;
+        break;
+    }
     case Kind::Aid: session_->aid(k.aid); break;
     case Kind::Attn: session_->attn(); break;
     case Kind::SysReq: session_->sysreq(); break;

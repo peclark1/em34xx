@@ -14,7 +14,7 @@ namespace em34xx {
 
 constexpr int kClipboardPasteIntervalMs = 40;
 constexpr std::size_t kClipboardPasteMaxChars = 4096;
-constexpr char kClipboardPasteError[] = "Paste accepts up to 4096 supported ASCII characters; embedded line breaks and tabs require a single TN5250 display. Use Paste Fields for text containing both tabs and line breaks. Caret (^) is unsupported.";
+constexpr char kClipboardPasteError[] = "Paste accepts up to 4096 supported ASCII characters; embedded line breaks require a TN3270 or single TN5250 display, and tabs require a single TN5250 display. Use Paste Fields for text containing both tabs and line breaks. Caret (^) is unsupported.";
 constexpr char kClipboardPasteStopped[] =
     "Paste stopped: input was not ready or a keystroke could not be confirmed. Some text may already have been typed. Check the field before retrying.";
 
@@ -141,7 +141,11 @@ public:
     static constexpr uint64_t kTimeoutMs = 5000;
     static constexpr uint64_t kInitialQuietMs = 40;
 
-    bool start(ClipboardPaste queue, uint64_t now, const PasteFeedback& feedback) {
+    bool start(ClipboardPaste queue, uint64_t now, PasteFeedback feedback) {
+        if (feedback.block_only && !queue.block()) {
+            if (queue.field()) return false;
+            feedback = {};   // preserve timed single-line paste
+        }
         if ((queue.needs_navigation() || queue.field()) && !feedback.supported) return false;
         if ((queue.block() || queue.field()) && (feedback.cols <= 0 || feedback.rows <= 0)) return false;
         if (waiting_) {
