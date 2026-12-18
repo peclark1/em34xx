@@ -59,10 +59,10 @@ public:
     Engine& engine() { return engine_; }
     const Engine& engine() const { return engine_; }
 
-    // Owner thread: operator actions. aid() sends the inbound record.
+    // Owner thread: operator actions. aid() confirms the reply was queued.
     bool type(uint8_t ebcdic) { return engine_.type(ebcdic); }
     void key(Key k) { engine_.key(k); }
-    void aid(uint8_t aid);
+    bool aid(uint8_t aid);
     // The ATTN key: a Telnet IP command [documented: RFC 2355 section 11].
     void attn() { send_command(telnet::IP, "ATTN"); }
     // The SYSREQ key: a Telnet AO command [documented: RFC 2355 section
@@ -73,7 +73,7 @@ public:
 private:
     bool transparent(const telnet::TelnetCodec& codec);   // I/O thread
     bool record(std::vector<uint8_t>& rec);                // I/O thread
-    void queue_outbound(const std::vector<uint8_t>& record);
+    bool queue_outbound(const std::vector<uint8_t>& record);
     void send_command(uint8_t command, const char* what);
 
     telnet::Connection conn_;

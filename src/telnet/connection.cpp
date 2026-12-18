@@ -95,20 +95,21 @@ std::vector<std::string> Connection::take_log() {
     return out;
 }
 
-void Connection::send_record(const std::vector<uint8_t>& record) { queue_framed(TelnetCodec::frame(record)); }
+bool Connection::send_record(const std::vector<uint8_t>& record) { return queue_framed(TelnetCodec::frame(record)); }
 
 void Connection::send_command(uint8_t command) { queue_framed({IAC, command}); }
 
-void Connection::queue_framed(std::vector<uint8_t> framed) {
+bool Connection::queue_framed(std::vector<uint8_t> framed) {
     std::lock_guard<std::mutex> g(mu_);
     // A host that does not read must not make us hold replies without
     // limit: the I/O thread fails the session when it sees the overflow.
     if (outbound_overflow_ || outbound_bytes_ + framed.size() > kMaxQueuedBytes) {
         outbound_overflow_ = true;
-        return;
+        return false;
     }
     outbound_bytes_ += framed.size();
     outbound_.push_back(std::move(framed));
+    return true;
 }
 
 std::deque<std::vector<uint8_t>> Connection::take_records() {

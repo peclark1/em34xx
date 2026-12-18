@@ -270,7 +270,7 @@ bool Machine::can_resume_qcmd() const {
 std::string Machine::qcmd_pause_detail() const {
     if (qcmd_.state() != QcmdState::Paused || qcmd_.index() >= qcmd_.commands().size()) return {};
     QcmdPanel panel;
-    if (!line_host_->qcmd_panel(panel)) return {};
+    if (!line_host_->qcmd_panel(panel) || panel.ispf) return {};
     if (panel.inquiry) return "Operator inquiry requires a reply. Respond on the terminal.";
     const auto r = classify_qcmd_history(qcmd_before_, panel, qcmd_.commands()[qcmd_.index()]);
     if (!r.matched) return {};
@@ -315,7 +315,7 @@ void Machine::tick_qcmd() {
     const auto state = qcmd_.state();
     QcmdResult result = QcmdResult::Unknown;
     if ((state == QcmdState::Waiting || state == QcmdState::EnterPending) &&
-        panel.recognized && qcmd_.index() < qcmd_.commands().size())
+        panel.recognized && !panel.ispf && qcmd_.index() < qcmd_.commands().size())
         result = classify_qcmd_history(qcmd_before_, panel, qcmd_.commands()[qcmd_.index()]).result;
     auto o = qcmd_observation(panel, f, result);
     if (state == QcmdState::Typing) {
@@ -341,8 +341,12 @@ void Machine::tick_qcmd() {
     if (action == QcmdAction::TypeCommand) {
         qcmd_before_ = std::move(panel);
         ClipboardPaste queue;
+        auto feedback = f;
+        // The queue verifies the panel, field and typed text before Enter.
+        // Ordinary TN3270 single-line paste still uses timed pacing.
+        feedback.block_only = false;
         if (!queue.start(std::string_view(qcmd_.commands()[qcmd_.index()])) ||
-            !paste_flow_.start(std::move(queue), now, f)) cancel_qcmd();
+            !paste_flow_.start(std::move(queue), now, feedback)) cancel_qcmd();
     } else if (action == QcmdAction::SubmitEnter) {
         // Physical terminal Enter (set-3 58), not Field Exit (set-3 5A).
         if (!keyboard_ || !keyboard_->paste_idle() ||

@@ -11,7 +11,7 @@
 namespace em34xx {
 
 // Host-independent command queue. The caller must supply a validated QCMD
-// observation from the same emulation-thread snapshot as PasteFeedback.
+// or ISPF observation from the same emulation-thread snapshot as PasteFeedback.
 // This header never generates keycodes; Machine dispatches explicit actions.
 enum class QcmdResult { Unknown, Success, Failure };
 enum class QcmdState { Idle, Ready, Typing, EnterPending, Waiting, Paused, Complete, Stopped };
@@ -20,7 +20,7 @@ enum class QcmdEntry { Queued, Typing, Typed, SubmissionUnknown, Submitted, Retu
 
 struct QcmdObservation {
     PasteFeedback input;
-    bool recognized = false; // exact validated QCMD layout, not title alone
+    bool recognized = false; // validated command-panel layout
     int request_level = -1;
     int command_start = -1, command_end = -1; // exclusive
     int command_limit = 0; // optional validated maximum; 0 means field capacity minus one
@@ -28,6 +28,7 @@ struct QcmdObservation {
     QcmdResult result = QcmdResult::Unknown; // classifier for THIS response only
     bool typing_complete = false; // scheduler finished this request successfully
     bool typing_failed = false;
+    bool ispf = false;
 };
 
 inline bool parse_qcmd_commands(std::string_view text, std::vector<std::string>& out) {
@@ -73,6 +74,7 @@ public:
         index_ = 0;
         session_ = o.input.session;
         level_ = o.request_level;
+        ispf_ = o.ispf;
         timeout_ = timeout;
         state_ = QcmdState::Ready;
         reason_ = "";
@@ -105,11 +107,11 @@ public:
         }
         if (state_ == QcmdState::Paused) return QcmdAction::None;
         if (state_ == QcmdState::Ready) {
-            if (!empty_ready(o) || o.request_level != level_ ||
+            if (!empty_ready(o) || o.ispf != ispf_ || o.request_level != level_ ||
                 f.host_epoch != host_epoch_ || f.events != events_ ||
                 f.input_read_epoch != read_epoch_ ||
                 !fits(o, commands_[index_])) {
-                stop("QCMD is no longer ready or command is too long");
+                stop("command panel is no longer ready or command is too long");
                 return QcmdAction::None;
             }
             start_ = o.command_start;
@@ -128,7 +130,7 @@ public:
             }
             if (!o.typing_complete) return QcmdAction::None;
             // Strict comparison: no automatic case folding or correction of
-            // quoted CL literals. Reserve one field cell to avoid auto-advance.
+            // quoted literals. Reserve one field cell to avoid auto-advance.
             if (o.command_text != commands_[index_] || !f.modifiers_clear ||
                 f.cursor != start_ + int(commands_[index_].size()) ||
                 f.events != events_ + commands_[index_].size()) {
@@ -164,6 +166,15 @@ public:
                 stop("command response timed out; outcome unknown");
                 return QcmdAction::None;
             }
+            if (ispf_ && f.host_epoch > host_epoch_) {
+                if (o.ispf && empty_ready(o)) {
+                    entries_[index_] = QcmdEntry::Returned;
+                    pause("review the TSO command result before continuing");
+                } else {
+                    pause("review terminal output and return to the empty ISPF Command Shell");
+                }
+                return QcmdAction::None;
+            }
             if (f.inhibited || !f.modifiers_clear || !f.input_read_pending ||
                 f.input_read_epoch <= read_epoch_ || f.host_epoch <= host_epoch_)
                 return QcmdAction::None;
@@ -173,8 +184,8 @@ public:
                 pause("command failed; clear retained input before resuming");
                 return QcmdAction::None;
             }
-            if (!empty_ready(o) || o.request_level != level_) {
-                pause("interactive or unrecognized screen; return to QCMD");
+            if (!empty_ready(o) || o.ispf != ispf_ || o.request_level != level_) {
+                pause("interactive or unrecognized screen; return to the original command panel");
                 return QcmdAction::None;
             }
             if (o.result != QcmdResult::Success) {
@@ -192,7 +203,7 @@ public:
     // Explicit operator decision to continue with the NEXT command after
     // inspecting a returned/interactive screen. Never resubmit the old one.
     bool can_resume(const QcmdObservation& o) const {
-        return state_ == QcmdState::Paused && resume_allowed_ && empty_ready(o) &&
+        return state_ == QcmdState::Paused && resume_allowed_ && empty_ready(o) && o.ispf == ispf_ &&
             o.input.session == session_ && o.request_level == level_ &&
             o.input.input_read_epoch > read_epoch_ && o.input.host_epoch > host_epoch_;
     }
@@ -224,7 +235,7 @@ private:
             f.cursor == o.command_start && o.command_text.empty();
     }
     bool same_field(const QcmdObservation& o) const {
-        return o.recognized && o.request_level == level_ &&
+        return o.recognized && o.ispf == ispf_ && o.request_level == level_ &&
             o.command_start == start_ && o.command_end == end_ &&
             o.input.field_start == start_ && o.input.field_end == end_;
     }
@@ -260,6 +271,7 @@ private:
     int level_ = -1, start_ = -1, end_ = -1;
     const char* reason_ = "";
     bool resume_allowed_ = false;
+    bool ispf_ = false;
 };
 
 } // namespace em34xx

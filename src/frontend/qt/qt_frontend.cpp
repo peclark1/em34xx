@@ -1183,7 +1183,9 @@ void MainWindow::save_settings_file() {
 // Capture the clipboard once. Confirmation shows exactly the parsed list
 // that will be dispatched, and never re-reads a changed clipboard.
 void MainWindow::show_qcmd() {
-    const auto old = emu_.with_machine([](Machine& m) { return m.qcmd_queue().state(); });
+    const auto [old, coax] = emu_.with_machine([](Machine& m) {
+        return std::pair{m.qcmd_queue().state(), m.line_host()->line() == LineKind::Coax};
+    });
     if (old != QcmdState::Idle && old != QcmdState::Complete && old != QcmdState::Stopped) {
         statusBar()->showMessage(QStringLiteral("A command queue is already active."), 5000);
         return;
@@ -1194,7 +1196,7 @@ void MainWindow::show_qcmd() {
     if (!parse_qcmd_commands(text, commands) ||
         std::any_of(commands.begin(), commands.end(), [](const auto& cmd) { return cmd.size() > 73; })) {
         statusBar()->showMessage(QStringLiteral(
-            "Clipboard must contain one supported CL command per line (1–128 commands, up to 73 characters each; no edge spaces)."), 9000);
+            "Clipboard must contain one supported command per line (1–128 commands, up to 73 characters each; no edge spaces)."), 9000);
         return;
     }
     QDialog dialog(this);
@@ -1202,7 +1204,7 @@ void MainWindow::show_qcmd() {
     dialog.setObjectName(QStringLiteral("qcmdConfirm"));
     auto* layout = new QVBoxLayout(&dialog);
     auto* heading = new QLabel(QStringLiteral("Execute %1 command(s) on %2?")
-        .arg(qulonglong(commands.size())).arg(cur_.active ? qs(profile_display_name()) : QStringLiteral("the connected AS/400")), &dialog);
+        .arg(qulonglong(commands.size())).arg(cur_.active ? qs(profile_display_name()) : QStringLiteral("the connected host")), &dialog);
     heading->setTextFormat(Qt::PlainText);
     heading->setWordWrap(true);
     layout->addWidget(heading);
@@ -1213,9 +1215,11 @@ void MainWindow::show_qcmd() {
     for (const auto& command : commands) lines << qs(command);
     preview->setPlainText(lines.join(QLatin1Char('\n')));
     layout->addWidget(preview);
-    auto* help = new QLabel(QStringLiteral(
-        "Use QCMD partial display with detailed messages, history at Bottom and a blank command field. "
-        "Execution pauses on errors, unknown results or operator interaction."), &dialog);
+    auto* help = new QLabel(coax ? QStringLiteral(
+        "Start in the ISPF Command Shell with the cursor at the start of its empty input field. "
+        "Each TSO command must fit on the first input row. Review each result and choose Resume to continue.") :
+        QStringLiteral("Use QCMD partial display with detailed messages, history at Bottom and a blank command field. "
+                       "Execution pauses on errors, unknown results or operator interaction."), &dialog);
     help->setWordWrap(true);
     layout->addWidget(help);
     auto* buttons = new QHBoxLayout;
@@ -1238,8 +1242,9 @@ void MainWindow::show_qcmd() {
     if (isActiveWindow()) screen_->setFocus();
     const bool ok = emu_.running() && emu_.with_machine([&](Machine& m) { return m.start_qcmd(text); });
     if (!ok) {
-        statusBar()->showMessage(QStringLiteral(
-            "Queue not started: return to empty QCMD partial detailed display and check keyboard readiness."), 9000);
+        statusBar()->showMessage(coax ? QStringLiteral(
+            "Queue not started. Check that the ISPF Command Shell field is blank and each command fits on its first row.") :
+            QStringLiteral("Queue not started. Return to empty QCMD partial detailed display and check keyboard readiness."), 9000);
         return;
     }
     close_qcmd_notice();
@@ -1272,7 +1277,7 @@ void MainWindow::resume_qcmd_ui() {
         qcmd_last_pause_ = size_t(-1);
         if (isActiveWindow()) screen_->setFocus();
     } else statusBar()->showMessage(QStringLiteral(
-        "Cannot resume: return to the original QCMD request level with an empty command field."), 7000);
+        "Cannot resume. Return to the original command panel and put the cursor at the start of its empty field."), 7000);
     update_qcmd();
 }
 

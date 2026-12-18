@@ -71,6 +71,7 @@ public:
     std::string describe() const override;
     std::vector<LineSessionStatus> session_status() const override;
     PasteFeedback paste_feedback() const override;
+    bool qcmd_panel(QcmdPanel& out) const override;
     unsigned sessions_started() const { return cycle_.sessions_started(); }
 
     void from_terminal(const CoaxMessage& msg) override;

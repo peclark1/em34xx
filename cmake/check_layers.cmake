@@ -23,7 +23,7 @@ set(allowed_ebcdic ${emu} ebcdic)
 set(allowed_tn5250 ${emu} telnet ebcdic tn5250)
 set(allowed_tn3270 ${emu} telnet ebcdic tn3270)
 set(allowed_bridge ${emu} host telnet tn5250)
-set(allowed_coax ${emu} host telnet tn3270)
+set(allowed_coax ${emu} host telnet ebcdic tn3270)
 set(allowed_present ${emu} present)
 # The runtime: everything an end-user GUI build links. No monitor, no GDB.
 set(app_layer ${emu} input hw models host telnet ebcdic tn5250 tn3270 coax present pcl tray config app)

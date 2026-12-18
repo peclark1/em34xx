@@ -92,17 +92,16 @@ bool Client::record(std::vector<uint8_t>& rec) {
     return true;
 }
 
-void Client::queue_outbound(const std::vector<uint8_t>& record) {
+bool Client::queue_outbound(const std::vector<uint8_t>& record) {
     conn_.log(format("send record, %zu bytes, AID %02X", record.size(), record.empty() ? 0 : record[0]));
     if (tn3270e_) {
         // TN3270E header: 3270-DATA, no request or response flags, sequence
         // number 0 (no RESPONSES function) [RFC 2355 section 8].
         std::vector<uint8_t> r = {0, 0, 0, 0, 0};
         r.insert(r.end(), record.begin(), record.end());
-        conn_.send_record(r);
-    } else {
-        conn_.send_record(record);
+        return conn_.send_record(r);
     }
+    return conn_.send_record(record);
 }
 
 void Client::send_command(uint8_t command, const char* what) {
@@ -117,10 +116,11 @@ void Client::pump() {
     for (const auto& r : out) queue_outbound(r);
 }
 
-void Client::aid(uint8_t a) {
+bool Client::aid(uint8_t a) {
     std::vector<std::vector<uint8_t>> out;
     engine_.aid(a, out);
-    for (const auto& r : out) queue_outbound(r);
+    // One operator AID produces one read-modified record.
+    return !out.empty() && queue_outbound(out.front());
 }
 
 } // namespace tn3270

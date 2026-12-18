@@ -21,6 +21,7 @@ struct QcmdPanel {
     std::string command;
     int limit = 0;
     std::vector<std::string> history;
+    bool ispf = false;
 };
 using QcmdRows = std::array<std::string, 24>;
 
@@ -237,6 +238,7 @@ inline QcmdObservation qcmd_observation(const QcmdPanel& p, const PasteFeedback&
     o.command_limit = p.limit;
     o.command_text = p.command;
     o.result = result;
+    o.ispf = p.ispf;
     return o;
 }
 

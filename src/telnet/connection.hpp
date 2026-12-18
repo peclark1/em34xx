@@ -97,7 +97,8 @@ public:
 
     // Owner -> server, any thread: a logical record (escaped, ended with
     // IAC EOR), or a bare telnet command (IAC <command>).
-    void send_record(const std::vector<uint8_t>& record);
+    // True once accepted into the outbound queue. Delivery is asynchronous.
+    bool send_record(const std::vector<uint8_t>& record);
     void send_command(uint8_t command);
 
     // Server -> owner: the records queued since the last call.
@@ -111,7 +112,7 @@ private:
     void run();
     void run_session();
     void log_locked(const std::string& line);
-    void queue_framed(std::vector<uint8_t> framed);
+    bool queue_framed(std::vector<uint8_t> framed);
 
     const TelnetConfig cfg_;
     const TelnetSettings settings_;

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The coax CUT controller (host/coax/cut_controller.hpp): key bytes from
 // the terminal's poll responses.
+#include "ebcdic/codepage.hpp"
 #include "host/coax/cut_controller.hpp"
 #include "input/set3_keyboard.hpp"
 #include "machine/clipboard_paste.hpp"
+#include "machine/qcmd_screen.hpp"
 #include "tn3270/engine.hpp"
 
 #include <doctest/doctest.h>
@@ -430,5 +432,119 @@ TEST_CASE("TN3270 block paste confirms coax keys and respects ISPF-style edit fi
         for (int i = 0; i < 500 && flow.working(); ++i) tick(flow);
         CHECK(flow.status() == PasteStatus::Failed);
         CHECK(engine.cell(start + cols).ch == 0);
+    }
+}
+
+
+TEST_CASE("ISPF clipboard queue submits once and waits for operator review on TN3270") {
+    TelnetConfig cfg;
+    cfg.host = "host.example";
+    tn3270::Client* client = nullptr;
+    CutController cut([&](const TelnetConfig& c, int rows, int cols) {
+        auto session = std::make_unique<tn3270::Client>(
+            c, [](std::string&) { return std::make_unique<ReadyTransport>(); }, rows, cols);
+        client = session.get();
+        return session;
+    }, cfg);
+    uint64_t t = 0;
+    REQUIRE(identify(cut, t, 0x0E, 0x79));
+    for (int i = 0; i < 1000 && !cut.paste_feedback().online; ++i) {
+        cut.advance(t += 4'000'000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(cut.paste_feedback().online);
+    REQUIRE(client);
+
+    std::vector<uint8_t> shell{0x7E, 0x02, 0x1D, 0x60};
+    auto at = [&](int addr) {
+        uint8_t hi, lo;
+        tn3270::encode_address(addr, hi, lo);
+        shell.insert(shell.end(), {0x11, hi, lo});
+    };
+    const auto& cp = *ebcdic::CodePage::find("37");
+    auto label = [&](int addr, std::string_view s) {
+        at(addr);
+        for (char ch : s) {
+            uint8_t e;
+            REQUIRE(cp.from_unicode(ch, e));
+            shell.push_back(e);
+        }
+    };
+    label(2 * 80 + 31, "ISPF Command Shell");
+    label(3 * 80 + 1, "Enter TSO or Workstation commands below:");
+    label(5 * 80 + 1, "===>");
+    constexpr int start = 5 * 80 + 7;
+    at(start - 1);
+    shell.insert(shell.end(), {0x1D, 0x40, 0x13});
+    at(8 * 80 - 1);
+    shell.insert(shell.end(), {0x1D, 0x60});
+    label(9 * 80 + 1, "Place cursor on choice and press enter to Retrieve command");
+    label(11 * 80 + 1, "=> LISTCAT ENTRIES(MFS) ALL");
+
+    auto& engine = client->engine();
+    std::vector<std::vector<uint8_t>> out;
+    engine.process(shell, out);
+    QcmdPanel panel;
+    auto observation = [&] {
+        cut.qcmd_panel(panel);
+        return qcmd_observation(panel, cut.paste_feedback());
+    };
+    auto send_key = [&](uint8_t key) {
+        for (int i = 0; i < 500; ++i) {
+            cut.advance(t += 4'000'000);
+            CoaxMessage msg;
+            if (!cut.to_terminal(msg)) continue;
+            if (msg.front().bits == CoaxWord::command(0x01).bits) {
+                cut.from_terminal({CoaxWord{uint16_t(key << 2 | 2)}});
+                return true;
+            }
+            cut.from_terminal({CoaxWord::turnaround()});
+        }
+        return false;
+    };
+    auto o = observation();
+    REQUIRE(o.recognized);
+    CHECK(o.ispf);
+    CHECK(o.command_start == start);
+    CHECK(o.command_limit == 72);
+
+    QcmdQueue queue;
+    CHECK_FALSE(queue.start(std::string(73, 'a'), o, t / 1'000'000));
+    REQUIRE(queue.start("a\nb", o, t / 1'000'000));
+    REQUIRE(queue.advance(o, t / 1'000'000) == QcmdAction::TypeCommand);
+    REQUIRE(send_key(0x1C)); // a
+    o = observation();
+    CHECK(o.command_text == "a");
+    o.typing_complete = true;
+    REQUIRE(queue.advance(o, t / 1'000'000) == QcmdAction::SubmitEnter);
+    REQUIRE(send_key(0x58)); // terminal Enter
+    CHECK(engine.keyboard_locked());
+    CHECK(cut.paste_feedback().enter_accepted);
+
+    SUBCASE("unlock alone is not a fresh host response") {
+        queue.advance(observation(), t / 1'000'000);
+        CHECK(queue.state() == QcmdState::Waiting);
+        engine.key(tn3270::Key::Reset);
+        CHECK(queue.advance(observation(), t / 1'000'000) == QcmdAction::None);
+        CHECK(queue.state() == QcmdState::Waiting);
+    }
+    SUBCASE("a fresh shell pauses even when the command field is empty") {
+        engine.process(shell, out);
+        CHECK(queue.advance(observation(), t / 1'000'000) == QcmdAction::None);
+        CHECK(queue.state() == QcmdState::Paused);
+        CHECK(queue.entries()[0] == QcmdEntry::Returned);
+        CHECK(queue.entries()[1] == QcmdEntry::Queued);
+        REQUIRE(queue.resume(observation(), t / 1'000'000));
+        CHECK(queue.index() == 1);
+        CHECK(queue.advance(observation(), t / 1'000'000) == QcmdAction::TypeCommand);
+    }
+    SUBCASE("a different screen pauses and resume requires returning to the shell") {
+        engine.process({0xF5, 0x00}, out);
+        CHECK(queue.advance(observation(), t / 1'000'000) == QcmdAction::None);
+        CHECK(queue.state() == QcmdState::Paused);
+        CHECK_FALSE(queue.can_resume(observation()));
+        engine.process(shell, out);
+        REQUIRE(queue.resume(observation(), t / 1'000'000));
+        CHECK(queue.index() == 1);
     }
 }

@@ -397,6 +397,20 @@ step. TN3270 block paste requires visible alphanumeric fields and stops
 if the host updates the screen. Raw links and multiple-display sessions
 retain the timed single-line paste path.
 
+#### Run TSO commands from the clipboard
+
+In the Qt frontend, open the English ISPF Command Shell (option 6) over
+TN3270. Put the cursor at the start of its empty command field, then choose
+Terminal > Run Commands from Clipboard (Ctrl+Shift+R). The confirmation shows
+one TSO command per clipboard line. Each command must fit on the first input
+row. The queue verifies the typed text and submits it with terminal Enter.
+
+The queue pauses for review after each host response. Return to the empty
+ISPF Command Shell and choose Resume to advance the queue. After an
+interactive prompt, command output, or a different panel, use the terminal
+normally to get back to the shell. A fresh shell indicates readiness, and
+the queue leaves TSO success or failure for the operator to determine.
+
 **Logical NOT is not caret.** In the currently emulated US keyboard
 mapping, Shift+6 enters the IBM logical NOT sign (`¬`, U+00AC, CCSID 37
 `5F`), not the PC caret (`^`, U+005E, CCSID 37 `B0`). Ordinary keypresses

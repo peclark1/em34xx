@@ -53,7 +53,7 @@ public:
     // Whether host sessions hang off this controller (a bridge to TN5250 or
     // TN3270), as opposed to a test controller or none.
     virtual bool bridges_sessions() const { return false; }
-    // Optional clipboard flow control; no feedback for raw/script/coax links.
+    // Optional clipboard flow control; no feedback for raw or scripted links.
     virtual PasteFeedback paste_feedback() const { return {}; }
     // Optional same-thread recognized command panel; no raw screen export.
     virtual bool qcmd_panel(QcmdPanel&) const { return false; }

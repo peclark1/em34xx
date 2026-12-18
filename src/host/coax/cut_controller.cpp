@@ -5,9 +5,13 @@
 // observed in its firmware (analysis notes: the adapter specification).
 #include "host/coax/cut_controller.hpp"
 
+#include "ebcdic/codepage.hpp"
+#include "machine/qcmd_screen.hpp"
 #include "tn3270/display_code.hpp"
 #include "util/log.hpp"
 #include "util/strings.hpp"
+
+#include <algorithm>
 
 namespace em34xx {
 
@@ -379,11 +383,66 @@ PasteFeedback CutController::paste_feedback() const {
         f.cols = e.cols();
         f.cursor = e.cursor();
         f.host_epoch = e.host_epoch();
+        // TN3270 has no persistent Read Input request. A new host write
+        // with an unlocked keyboard is the equivalent readiness signal.
+        f.input_read_epoch = f.host_epoch;
+        f.input_read_pending = !e.keyboard_locked();
         const auto [start, end] = e.block_paste_span();
         f.field_start = start;
         f.field_end = end;
     }
     return f;
+}
+
+bool CutController::qcmd_panel(QcmdPanel& out) const {
+    out = {};
+    const auto f = paste_feedback();
+    if (!f.online || f.cols != 80 || f.rows < 10) return false;
+    const auto& e = session_->engine();
+    static const auto& cp = *ebcdic::CodePage::find("37");
+    const auto ascii = [&](int a) {
+        const auto& cell = e.cell(a);
+        if (cell.fa || cell.ch == 0) return ' ';
+        const auto ch = cp.to_unicode(cell.ch);
+        return !cell.charset && ch >= 0x20 && ch <= 0x7e ? char(ch) : '\x01';
+    };
+    const auto at = [&](int row, int col, std::string_view label) {
+        const int address = row * f.cols + col;
+        for (size_t i = 0; i < label.size(); ++i)
+            if (ascii(address + int(i)) != label[i]) return false;
+        return true;
+    };
+    // English OS/390 ISPF Command Shell as shown on the model 4 screen.
+    // The title, prompt, and history instructions distinguish it from
+    // ordinary ISPF commands and displayed command output.
+    if (!at(2, 31, "ISPF Command Shell") ||
+        !at(3, 1, "Enter TSO or Workstation commands below:") ||
+        !at(5, 1, "===>") || !at(9, 1, "Place cursor on choice"))
+        return false;
+
+    const int start = f.field_start, end = f.field_end;
+    const int first_row_end = 6 * f.cols;
+    const int area_end = 8 * f.cols;
+    if (start < 5 * f.cols + 6 || start > 5 * f.cols + 8 || end <= start + 1 || end > area_end)
+        return false;
+    std::string command;
+    for (int a = start; a < end; ++a) {
+        const char ch = ascii(a);
+        if (ch == '\x01' || (a >= first_row_end && ch != ' ')) return false;
+        command += ch;
+    }
+    // Some panels can use separate fields for the continuation area.
+    for (int a = end; a < area_end; ++a) {
+        if (!e.cell(a).fa && !tn3270::fa_protected(e.field_attr(a)) && ascii(a) != ' ')
+            return false;
+    }
+    out.recognized = out.ispf = true;
+    out.level = 0; // This panel has no QCMD request level.
+    out.start = start;
+    out.end = end;
+    out.limit = std::min(end, first_row_end) - start - 1;
+    out.command = qcmd_trim_right(std::move(command));
+    return true;
 }
 
 void CutController::keystroke(uint8_t code) {
@@ -398,7 +457,7 @@ void CutController::keystroke(uint8_t code) {
     f.position = k.position;
     f.shift = keys_.shift();
     f.action = PasteAction::Other;
-    f.accepted = false;
+    f.accepted = f.enter_accepted = false;
     switch (k.kind) {
     case Kind::Character:
         f.action = PasteAction::Character;
@@ -418,7 +477,12 @@ void CutController::keystroke(uint8_t code) {
                      session_->engine().cursor() != before;
         break;
     }
-    case Kind::Aid: session_->aid(k.aid); break;
+    case Kind::Aid: {
+        const bool queued = session_->aid(k.aid);
+        f.enter_accepted = queued && k.aid == uint8_t(tn3270::Aid::Enter) &&
+                           !f.shift && !keys_.alt();
+        break;
+    }
     case Kind::Attn: session_->attn(); break;
     case Kind::SysReq: session_->sysreq(); break;
     case Kind::None: break;
