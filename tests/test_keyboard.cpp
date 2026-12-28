@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "hw/keyboard_interface.hpp"
 #include "machine/clipboard_paste.hpp"
+#include "machine/qcmd_queue.hpp"
+#include "tn5250/qcmd_screen_decode.hpp"
 #include "input/keyboard_ids.hpp"
 #include "input/set3_keyboard.hpp"
 
@@ -1030,4 +1032,448 @@ TEST_CASE("field mode remains explicit and tabs retain field navigation") {
     CHECK_FALSE(q.block());
     REQUIRE(q.start(std::string_view("A\nB")));
     CHECK(q.block());
+}
+
+namespace {
+QcmdObservation qcmd_ready() {
+    QcmdObservation o;
+    o.recognized = true;
+    o.request_level = 1;
+    o.command_start = 1200;
+    o.command_end = 1320;
+    auto& f = o.input;
+    f.supported = f.online = f.modifiers_clear = f.input_read_pending = true;
+    f.inhibited = false;
+    f.session = 7; f.host_epoch = 10; f.input_read_epoch = 3;
+    f.rows = 24; f.cols = 80;
+    f.cursor = f.field_start = o.command_start;
+    f.field_end = o.command_end;
+    return o;
+}
+void qcmd_typed(QcmdObservation& o, std::string_view text) {
+    o.command_text = text;
+    o.typing_complete = true;
+    o.input.events += text.size();
+    o.input.cursor = o.command_start + int(text.size());
+}
+void qcmd_return(QcmdObservation& o, QcmdResult result) {
+    o.command_text = {};
+    o.typing_complete = false;
+    o.input.cursor = o.command_start;
+    o.input.inhibited = false;
+    o.input.input_read_pending = true;
+    ++o.input.host_epoch;
+    ++o.input.input_read_epoch;
+    o.result = result;
+}
+}
+
+TEST_CASE("QCMD parses commands without silently changing case or joining lines") {
+    std::vector<std::string> commands;
+    REQUIRE(parse_qcmd_commands("CMD1\r\n\rCMD2\n   \nCMD3 'Mixed case'", commands));
+    CHECK(commands == std::vector<std::string>{"CMD1", "CMD2", "CMD3 'Mixed case'"});
+    for (auto invalid : {"", "   \r\n", "VALID\nBAD^", "CMD\tX", "CMD\x01"}) {
+        CHECK_FALSE(parse_qcmd_commands(invalid, commands));
+        CHECK(commands.empty());
+    }
+}
+
+TEST_CASE("QCMD requires verified typing, acknowledged Enter and fresh host input read") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    REQUIRE(q.start("CMD1\nCMD2", o, 0));
+    CHECK(q.advance(o, 1) == QcmdAction::TypeCommand);
+    CHECK(q.advance(o, 2) == QcmdAction::None);
+    qcmd_typed(o, "CMD1");
+    CHECK(q.advance(o, 3) == QcmdAction::SubmitEnter);
+    CHECK(q.advance(o, 4) == QcmdAction::None);
+    ++o.input.events;
+    o.input.enter_accepted = true;
+    o.input.input_read_pending = false;
+    o.input.inhibited = true;
+    CHECK(q.advance(o, 5) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Waiting);
+    // A host record and unlock alone are insufficient.
+    ++o.input.host_epoch;
+    o.input.inhibited = false;
+    CHECK(q.advance(o, 6) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Waiting);
+    qcmd_return(o, QcmdResult::Success);
+    CHECK(q.advance(o, 7) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Ready);
+    CHECK(q.advance(o, 8) == QcmdAction::TypeCommand);
+    qcmd_typed(o, "CMD2");
+    CHECK(q.advance(o, 9) == QcmdAction::SubmitEnter);
+    // Fast host: the lock transition is not visible to the scheduler.
+    ++o.input.events;
+    o.input.enter_accepted = true;
+    qcmd_return(o, QcmdResult::Success);
+    CHECK(q.advance(o, 10) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Complete);
+    CHECK(q.entries()[0] == QcmdEntry::Returned);
+    CHECK(q.entries()[1] == QcmdEntry::Returned);
+}
+
+TEST_CASE("QCMD stops before Enter on stale layout or mismatched typed text") {
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        QcmdQueue q;
+        auto o = qcmd_ready();
+        REQUIRE(q.start("CMD1", o, 0));
+        REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+        qcmd_typed(o, scenario == 0 ? "CMDX" : "CMD1");
+        if (scenario == 1) ++o.input.host_epoch;
+        if (scenario == 2) ++o.input.session;
+        if (scenario == 3) ++o.request_level;
+        CHECK(q.advance(o, 2) == QcmdAction::None);
+        CHECK(q.state() == QcmdState::Stopped);
+    }
+}
+
+TEST_CASE("QCMD pauses on failure, ambiguity or interactive screen and never repeats Enter") {
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        QcmdQueue q;
+        auto o = qcmd_ready();
+        REQUIRE(q.start("CMD1\nCMD2", o, 0));
+        REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+        qcmd_typed(o, "CMD1");
+        REQUIRE(q.advance(o, 2) == QcmdAction::SubmitEnter);
+        ++o.input.events;
+        o.input.enter_accepted = true;
+        qcmd_return(o, scenario == 0 ? QcmdResult::Failure : QcmdResult::Unknown);
+        if (scenario == 2) o.recognized = false;
+        CHECK(q.advance(o, 3) == QcmdAction::None);
+        CHECK(q.state() == QcmdState::Paused);
+        CHECK(q.advance(o, 4) == QcmdAction::None);
+        if (scenario == 2) {
+            CHECK_FALSE(q.resume(o, 5));
+            o.recognized = true;
+            qcmd_return(o, QcmdResult::Unknown);
+        }
+        REQUIRE(q.resume(o, 6));
+        CHECK(q.index() == 1);
+        CHECK(q.advance(o, 7) == QcmdAction::TypeCommand);
+    }
+}
+
+TEST_CASE("QCMD refuses ambiguous start and never retries an uncertain submission") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    o.input.input_read_pending = false;
+    CHECK_FALSE(q.start("CMD1", o, 0));
+    o = qcmd_ready();
+    o.command_text = "OLD";
+    CHECK_FALSE(q.start("CMD1", o, 0));
+    o = qcmd_ready();
+    REQUIRE(q.start("CMD1\nCMD2", o, 0));
+    REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+    qcmd_typed(o, "CMD1");
+    REQUIRE(q.advance(o, 2) == QcmdAction::SubmitEnter);
+    CHECK(q.advance(o, 2 + QcmdQueue::kAckMs) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Stopped);
+    CHECK(q.entries()[0] == QcmdEntry::SubmissionUnknown);
+    CHECK_FALSE(q.resume(o, 6000));
+    CHECK(q.advance(o, 6001) == QcmdAction::None);
+}
+
+namespace {
+QcmdRows qcmd_panel_rows() {
+    QcmdRows rows;
+    for (auto& row : rows) row.assign(80, ' ');
+    auto put = [&](int r, int col, std::string_view text) {
+        rows[r].replace(size_t(col), text.size(), text);
+    };
+    put(0, 33, "Command Entry");
+    put(1, 59, "Request level:"); put(1, 76, "4");
+    put(2, 1, "All previous commands and messages:");
+    put(3, 2, "4 > WRKACTJOB");
+    put(4, 2, "4 > CRTLIB LIB(QCMDTEST) TEXT('Command queue test library')");
+    put(5, 6, "Library QCMDTEST created.");
+    put(15, 73, "Bottom");
+    put(16, 1, "Type command, press Enter.");
+    put(17, 1, "===>");
+    put(21, 1, "F3=Exit"); put(21, 37, "F10=Exclude detailed messages");
+    put(22, 1, "F11=Display full"); put(22, 23, "F12=Cancel");
+    return rows;
+}
+PasteFeedback qcmd_panel_feedback() {
+    auto f = qcmd_ready().input;
+    f.cursor = f.field_start = f.form_start = 17 * 80 + 6;
+    f.field_end = f.form_end = 21 * 80 - 1;
+    return f;
+}
+}
+
+TEST_CASE("QCMD V2R3 partial detailed layout requires visible safe field and history bottom") {
+    const auto rows = qcmd_panel_rows();
+    const auto f = qcmd_panel_feedback();
+    auto p = recognize_qcmd_rows(rows, f);
+    REQUIRE(p.recognized);
+    CHECK(p.level == 4);
+    CHECK(p.command.empty());
+    CHECK(p.limit == 73);
+    CHECK(p.history.size() == 3);
+    for (int scenario = 0; scenario < 9; ++scenario) {
+        auto bad = rows;
+        auto feedback = f;
+        if (scenario == 0) bad[0].replace(33, 13, "Other Display");
+        if (scenario == 1) bad[15].replace(73, 6, "More..");
+        if (scenario == 2) bad[2].replace(1, 34, 34, ' ');
+        if (scenario == 3) --feedback.field_start;
+        if (scenario == 4) feedback.form_start = -1;
+        if (scenario == 5) bad[18][10] = 'X';
+        if (scenario == 6) feedback.cols = 132;
+        if (scenario == 7) --feedback.field_end, --feedback.form_end;
+        if (scenario == 8) ++feedback.field_end, ++feedback.form_end;
+        CHECK_FALSE(recognize_qcmd_rows(bad, feedback).recognized);
+    }
+    QcmdRows inquiry;
+    for (auto& row : inquiry) row.assign(80, ' ');
+    inquiry[0].replace(27, 24, "Display Program Messages");
+    inquiry[18].replace(1, 24, "Type reply, press Enter.");
+    inquiry[19].replace(3, 11, "Reply . . .");
+    const auto i = recognize_qcmd_rows(inquiry, f);
+    CHECK(i.inquiry);
+    CHECK_FALSE(i.recognized);
+}
+
+TEST_CASE("QCMD history distinguishes duplicate commands with different outcomes and scrolling") {
+    auto rows = qcmd_panel_rows();
+    auto f = qcmd_panel_feedback();
+    const std::string command = "CRTLIB LIB(QCMDTEST) TEXT('Command queue test library')";
+    auto before = recognize_qcmd_rows(rows, f);
+    auto success_before = before;
+    success_before.history.resize(1);
+    auto r = classify_qcmd_history(success_before, before, command);
+    CHECK(r.matched);
+    CHECK(r.result == QcmdResult::Success);
+    auto after = before;
+    after.history.erase(after.history.begin());
+    after.history.push_back("  4 > " + command);
+    after.history.push_back("      Library QCMDTEST already exists.");
+    after.command = command;
+    r = classify_qcmd_history(before, after, command);
+    CHECK(r.matched);
+    CHECK(r.result == QcmdResult::Failure);
+    REQUIRE(r.messages.size() == 1);
+    CHECK(r.messages[0] == "Library QCMDTEST already exists.");
+    CHECK_FALSE(classify_qcmd_history(before, before, command).matched);
+    CHECK_FALSE(qcmd_history_delta({"A", "A"}, {"A", "A", "B"}).certain);
+    CHECK_FALSE(qcmd_history_delta({"A"}, {"B"}).certain);
+    CHECK(qcmd_history_delta({}, {"B"}).certain);
+}
+
+TEST_CASE("QCMD history rejects unrelated request levels, unknown messages and inquiry replies") {
+    const auto f = qcmd_panel_feedback();
+    auto before = recognize_qcmd_rows(qcmd_panel_rows(), f);
+    auto after = before;
+    after.history.push_back("  4 > CALL PGM(PASTETEST/INQTEST)");
+    after.history.push_back("      COMMAND QUEUE INQUIRY TEST");
+    after.history.push_back("    ? y");
+    auto r = classify_qcmd_history(before, after, "CALL PGM(PASTETEST/INQTEST)");
+    CHECK(r.matched);
+    CHECK(r.operator_reply);
+    CHECK(r.result == QcmdResult::Unknown);
+    after.history.back() = "      Some other diagnostic";
+    r = classify_qcmd_history(before, after, "CALL PGM(PASTETEST/INQTEST)");
+    CHECK(r.matched);
+    CHECK(r.result == QcmdResult::Unknown);
+    after.history[before.history.size()] = "  3 > CALL PGM(PASTETEST/INQTEST)";
+    CHECK_FALSE(classify_qcmd_history(before, after, "CALL PGM(PASTETEST/INQTEST)").matched);
+}
+
+TEST_CASE("QCMD records retained failure and requires clearing the command before resume") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    REQUIRE(q.start("CMD1\nCMD2", o, 0));
+    REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+    qcmd_typed(o, "CMD1");
+    REQUIRE(q.advance(o, 2) == QcmdAction::SubmitEnter);
+    ++o.input.events;
+    o.input.enter_accepted = true;
+    qcmd_return(o, QcmdResult::Failure);
+    o.command_text = "CMD1";
+    CHECK(q.advance(o, 3) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Paused);
+    CHECK(q.entries()[0] == QcmdEntry::Failed);
+    // The UI uses dispatching() for incidental focus/menu interruption.
+    // A paused queue must survive that interruption and remain resumable.
+    if (q.dispatching()) q.cancel();
+    CHECK(q.state() == QcmdState::Paused);
+    CHECK_FALSE(q.can_resume(o));
+    CHECK_FALSE(q.resume(o, 4));
+    o.command_text = {};
+    CHECK(q.can_resume(o));
+    REQUIRE(q.resume(o, 5));
+    CHECK_FALSE(q.can_resume(o));
+    CHECK(q.index() == 1);
+}
+
+TEST_CASE("QCMD V2R3 live geometry through decoded EBCDIC snapshot") {
+    const auto rows = qcmd_panel_rows();
+    auto f = qcmd_panel_feedback();
+    const auto* cp = ebcdic::CodePage::find("37");
+    REQUIRE(cp);
+    tn5250::ScreenSnapshot s;
+    s.rows = 24; s.cols = 80; s.cursor_row = 17; s.cursor_col = 6;
+    for (const auto& row : rows) {
+        for (unsigned char ch : row) {
+            tn5250::Cell cell;
+            REQUIRE(cp->from_unicode(ch, cell.ch));
+            s.cells.push_back(cell);
+        }
+    }
+    auto panel = recognize_qcmd(s, f, *cp);
+    REQUIRE(panel.recognized);
+    CHECK(panel.start == 1366);
+    CHECK(panel.end == 1679);
+    CHECK(panel.end - panel.start == 313);
+    CHECK(panel.limit == 73);
+    // An attribute and a hidden data cell must never expose hidden text.
+    s.cells[1366].attr = 0x27;
+    CHECK_FALSE(recognize_qcmd(s, f, *cp).recognized);
+    s.cells[1366].attr = 0x24;
+    s.cells[1366].ch = 0;
+    REQUIRE(recognize_qcmd(s, f, *cp).recognized);
+    // Same panel, but cursor and metadata disagree.
+    ++s.cursor_col;
+    CHECK_FALSE(recognize_qcmd(s, f, *cp).recognized);
+}
+
+TEST_CASE("QCMD waits across partial inquiry writes before pausing for a reply") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    REQUIRE(q.start("CALL PGM(PASTETEST/INQTEST)\nDLYJOB DLY(5)", o, 0));
+    REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+    qcmd_typed(o, "CALL PGM(PASTETEST/INQTEST)");
+    REQUIRE(q.advance(o, 2) == QcmdAction::SubmitEnter);
+    ++o.input.events;
+    o.input.enter_accepted = true;
+    o.input.input_read_pending = false;
+    o.input.inhibited = true;
+    CHECK(q.advance(o, 3) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Waiting);
+    // Live log: two partial host writes before a new input read.
+    o.recognized = false;
+    for (uint64_t now : {4, 5}) {
+        ++o.input.host_epoch;
+        CHECK(q.advance(o, now) == QcmdAction::None);
+        CHECK(q.state() == QcmdState::Waiting);
+    }
+    ++o.input.host_epoch;
+    ++o.input.input_read_epoch;
+    o.input.input_read_pending = true;
+    o.input.inhibited = false;
+    o.input.cursor = o.input.field_start = 1537;
+    o.input.field_end = 1679;
+    CHECK(q.advance(o, 6) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Paused);
+    CHECK_FALSE(q.resume(o, 7));
+    CHECK(q.advance(o, 8) == QcmdAction::None);
+    CHECK(q.index() == 0);
+}
+
+TEST_CASE("QCMD physical Enter is distinct from ordinary clipboard characters on both keyboards") {
+    for (auto type : {KeyboardType::Terminal122, KeyboardType::Enhanced}) {
+        uint8_t id1 = 0, id2 = 0;
+        REQUIRE(keyboard_id_bytes(type, "us", id1, id2));
+        Set3Keyboard k(type, id1, id2);
+        k.power_on();
+        drain(k);
+        CHECK(Set3Keyboard::hid_to_set3(type, 0xe4) == 0x58);
+        CHECK(Set3Keyboard::hid_to_set3(type, 0x28) == 0x5a);
+        REQUIRE(k.paste_key(0xe4, false));
+        CHECK(drain(k) == Bytes{0x58});
+        ClipboardPaste p;
+        REQUIRE(p.start(std::string_view("A\nB\tC"), PasteMode::Field));
+        while (const auto stroke = p.next()) CHECK(stroke->hid != 0xe4);
+    }
+}
+
+TEST_CASE("QCMD validates every command before starting and stops after cancellation") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    o.command_limit = 5;
+    CHECK_FALSE(q.start("CMD1\nTOOLONG", o, 0));
+    CHECK_FALSE(q.start("CMD1\n CMD2", o, 0));
+    CHECK_FALSE(q.start("CMD1\nCMD2 ", o, 0));
+    REQUIRE(q.start("CMD1\nCMD2", o, 0));
+    REQUIRE(q.advance(o, 1) == QcmdAction::TypeCommand);
+    q.cancel();
+    qcmd_typed(o, "CMD1");
+    CHECK(q.advance(o, 2) == QcmdAction::None);
+    CHECK(q.state() == QcmdState::Stopped);
+    CHECK_FALSE(q.resume(o, 3));
+}
+
+TEST_CASE("QCMD single submission disambiguates repeated inquiry history in live V2R3 test") {
+    const std::string cmd = "CHKOBJ OBJ(PASTETEST/TEST) OBJTYPE(*PGM)";
+    QcmdPanel before, after;
+    before.recognized = after.recognized = true;
+    before.level = after.level = 4;
+    // Reconstructed preceding page from the live screenshot: the final
+    // CHKOBJ is new, and one old row has scrolled out of view.
+    after.history = {
+        "  4 > CALL PGM(PASTETEST/INQTEST)",
+        "      COMMAND QUEUE INQUIRY TEST",
+        "    ? y",
+        "  4 > " + cmd,
+        "  4 > DLYJOB DLY(5)",
+        "  4 > CHKOBJ OBJ(PASTETEST/ZZQCMDTEST) OBJTYPE(*PGM)",
+        "      Object ZZQCMDTEST in library PASTETEST not found.",
+        "  4 > WRKACTJOB",
+        "  4 > CALL PGM(PASTETEST/INQTEST)",
+        "      COMMAND QUEUE INQUIRY TEST",
+        "    ? y",
+        "  4 > " + cmd
+    };
+    before.history = after.history;
+    before.history.pop_back();
+    before.history.insert(before.history.begin(), "      Earlier history");
+    CHECK_FALSE(qcmd_history_delta(before.history, after.history).certain);
+    const auto d = qcmd_submission_delta(before.history, after.history, 4, cmd);
+    REQUIRE(d.certain);
+    REQUIRE(d.appended.size() == 1);
+    CHECK(d.appended[0] == "  4 > " + cmd);
+    const auto r = classify_qcmd_history(before, after, cmd);
+    CHECK(r.matched);
+    CHECK(r.result == QcmdResult::Success);
+    CHECK_FALSE(classify_qcmd_history(after, after, cmd).matched);
+    CHECK_FALSE(qcmd_submission_delta(before.history, after.history, 3, cmd).certain);
+}
+
+TEST_CASE("QCMD submission alignment still refuses lost history and extra command echoes") {
+    const std::string cmd = "DLYJOB DLY(5)";
+    const std::string echo = "  4 > " + cmd;
+    CHECK_FALSE(qcmd_submission_delta({"Old"}, {echo}, 4, cmd).certain);
+    CHECK_FALSE(qcmd_submission_delta({"Old"}, {"Old", echo, echo}, 4, cmd).certain);
+    CHECK_FALSE(qcmd_submission_delta({echo, echo}, {echo, echo}, 4, cmd).certain);
+    auto d = qcmd_submission_delta({"Old"}, {"Old", echo, "      Unknown diagnostic"}, 4, cmd);
+    REQUIRE(d.certain);
+    CHECK(d.appended.size() == 2);
+}
+
+TEST_CASE("QCMD incidental interruptions stop dispatch but preserve paused recovery") {
+    QcmdQueue q;
+    auto o = qcmd_ready();
+    REQUIRE(q.start("CMD1\nCMD2", o, 0));
+    CHECK(q.dispatching());
+    if (q.dispatching()) q.cancel();
+    CHECK(q.state() == QcmdState::Stopped);
+    CHECK_FALSE(q.dispatching());
+    REQUIRE(q.start("CMD1\nCMD2", o, 1));
+    REQUIRE(q.advance(o, 2) == QcmdAction::TypeCommand);
+    CHECK(q.dispatching());
+    qcmd_typed(o, "CMD1");
+    REQUIRE(q.advance(o, 3) == QcmdAction::SubmitEnter);
+    ++o.input.events;
+    o.input.enter_accepted = true;
+    qcmd_return(o, QcmdResult::Unknown);
+    CHECK(q.advance(o, 4) == QcmdAction::None);
+    REQUIRE(q.state() == QcmdState::Paused);
+    CHECK_FALSE(q.dispatching());
+    if (q.dispatching()) q.cancel();
+    CHECK(q.state() == QcmdState::Paused);
+    q.cancel(); // explicit Cancel is still honored while paused
+    CHECK(q.state() == QcmdState::Stopped);
+    CHECK_FALSE(q.resume(o, 5));
 }

@@ -136,6 +136,8 @@ public:
     Indicators indicators() const override;
     uint64_t generation() const override { return generation_; }
     uint64_t host_epoch() const override { return host_epoch_; }
+    uint64_t input_read_epoch() const override { return input_read_epoch_; }
+    bool input_read_pending() const override { return read_pending(); }
     bool paste_input_span(int& start, int& end) const override;
     PasteField paste_field() const override;
     Rect take_dirty() override;
@@ -180,6 +182,7 @@ private:
     void apply_cc0(uint8_t cc0);
     void apply_cc1(uint8_t cc1, int cursor_order);
     void send_negative(uint32_t sense);
+    void qcmd_diagnostic(const char* event, unsigned opcode) const;
     void send(uint8_t opcode, uint8_t flags, std::vector<uint8_t> data);
     // Per-record limits; over the limit the record ends in a negative response.
     void count_reply();
@@ -301,7 +304,7 @@ private:
     unsigned record_replies_ = 0;     // replies sent for the current host record
     size_t record_cells_ = 0;         // cells touched by repeat-type operations
 
-    uint64_t generation_ = 1, host_epoch_ = 0;
+    uint64_t generation_ = 1, host_epoch_ = 0, input_read_epoch_ = 0;
     Rect dirty_;
     unsigned alarms_ = 0;
 };

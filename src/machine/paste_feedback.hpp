@@ -26,6 +26,11 @@ struct PasteFeedback {
     int rows = 0, cols = 0, cursor = -1;
     int field_start = -1, field_end = -1; // exclusive
     uint64_t host_epoch = 0;
+    uint64_t input_read_epoch = 0;
+    bool input_read_pending = false;
+    // Last accepted Enter action (not a keyboard-unlock observation).
+    // This is observational only; normal clipboard parsing cannot emit Enter.
+    bool enter_accepted = false;
     // Safe form-field geometry. Distinct from visible block-paste span.
     int form_start = -1, form_end = -1, form_next = -1, form_newline = -1;
     int form_tail = 0;

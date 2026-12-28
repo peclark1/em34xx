@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host/twinax/wsc/tn5250_adapter.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
+
 namespace em34xx {
 namespace wsc {
 
@@ -54,6 +58,7 @@ void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
     paste_feedback_.position = a.position;
     paste_feedback_.shift = a.shift;
     paste_feedback_.accepted = false;
+    paste_feedback_.enter_accepted = false;
     paste_feedback_.action = PasteAction::Other;
     switch (a.kind) {
     case K::Character: {
@@ -64,7 +69,22 @@ void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
     }
     case K::Aid:
         if (a.aid == uint8_t(tn5250::Aid::Help)) session_.key_function(Key::Help);   // error help in error state
-        else session_.key_aid(tn5250::Aid(a.aid));
+        else {
+            const auto result = session_.key_aid(tn5250::Aid(a.aid));
+            paste_feedback_.enter_accepted = a.aid == uint8_t(tn5250::Aid::Enter) &&
+                result == tn5250::KeyResult::Accepted && !a.alt;
+            if (a.aid == uint8_t(tn5250::Aid::Enter)) {
+                const char* enabled = std::getenv("EM34XX_QCMD_DIAGNOSTICS");
+                if (enabled && std::string_view(enabled) == "1") {
+                    const auto f = paste_feedback();
+                    std::fprintf(stderr, "[qcmd] adapter-enter accepted=%u events=%llu host=%llu read=%llu pending=%u inhibited=%u\\n",
+                        unsigned(f.enter_accepted), static_cast<unsigned long long>(f.events),
+                        static_cast<unsigned long long>(f.host_epoch), static_cast<unsigned long long>(f.input_read_epoch),
+                        unsigned(f.input_read_pending), unsigned(f.inhibited));
+                    std::fflush(stderr);
+                }
+            }
+        }
         return;
     case K::Attn:
         session_.key_function(Key::Attention);

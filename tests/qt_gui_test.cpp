@@ -20,6 +20,7 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QClipboard>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -1256,6 +1257,69 @@ int main(int argc, char** argv) {
             if (settings.find("burn_in = \"off\"") == std::string::npos &&
                 settings.find("burn_in = 'off'") == std::string::npos)
                 fail("View > Burn-in > Off was not saved:\n" + settings);
+        };
+    } else if (scenario == "qcmd-clipboard") {
+        copy_roms(roms, user / "roms", rom3477);
+        steps = {
+            {"profile manager", [] {
+                 QWidget* d = window_titled("Connect to Profile");
+                 return d && click(d, "Close");
+             }},
+            {"clipboard and menu", [] {
+                 auto* w = main_window();
+                 if (!w || QApplication::activeModalWidget()) return false;
+                 auto* run = w->findChild<QAction*>(QStringLiteral("qcmdRunAction"));
+                 auto* strip = w->findChild<QWidget*>(QStringLiteral("qcmdStatusStrip"));
+                 if (!run || !strip) { fail("QCMD controls missing"); return true; }
+                 if (strip->isVisible()) fail("idle queue takes status bar space");
+                 if (run->shortcutContext() != Qt::WidgetShortcut ||
+                     !w->centralWidget()->actions().contains(run))
+                     fail("queue shortcut not scoped to terminal screen");
+                 for (auto* a : w->findChildren<QAction*>())
+                     if (plain(a->text()) == QStringLiteral("Paste") &&
+                         (a->shortcutContext() != Qt::WidgetShortcut ||
+                          !w->centralWidget()->actions().contains(a)))
+                         fail("normal terminal paste not scoped to terminal");
+                 QApplication::clipboard()->setText(QStringLiteral("DLYJOB DLY(5)\nCHKOBJ OBJ(QSYS/QCMD) OBJTYPE(*PGM)"));
+                 return trigger("Terminal", "Run Commands from Clipboard...");
+             }},
+            {"confirmation is read-only and snapshot stable", [] {
+                 auto* d = QApplication::activeModalWidget();
+                 if (!d || d->objectName() != QStringLiteral("qcmdConfirm")) return false;
+                 auto* preview = d->findChild<QPlainTextEdit*>(QStringLiteral("qcmdPreview"));
+                 if (!preview || !preview->isReadOnly()) { fail("confirmation preview not read-only"); return click(d, "Cancel"); }
+                 const auto expected = QStringLiteral("DLYJOB DLY(5)\nCHKOBJ OBJ(QSYS/QCMD) OBJTYPE(*PGM)");
+                 if (preview->toPlainText() != expected) fail("confirmation changed command text");
+                 QApplication::clipboard()->setText(QStringLiteral("different clipboard"));
+                 if (preview->toPlainText() != expected) fail("preview reread clipboard");
+                 auto* run = d->findChild<QPushButton*>(QStringLiteral("qcmdConfirmRun"));
+                 if (!run || run->text() != QStringLiteral("Run 2 Commands") || run->isDefault())
+                     fail("confirmation lacks explicit non-default Run button");
+                 return click(d, "Cancel");
+             }},
+            {"cancel confirmation leaves no queue", [] {
+                 auto* w = main_window();
+                 if (!w || QApplication::activeModalWidget()) return false;
+                 auto* strip = w->findChild<QWidget*>(QStringLiteral("qcmdStatusStrip"));
+                 if (!strip || strip->isVisible()) fail("cancelled preview left an active queue");
+                 auto* run = w->findChild<QAction*>(QStringLiteral("qcmdRunAction"));
+                 if (!run || !run->isEnabled()) fail("queue action unavailable after cancel");
+                 QApplication::clipboard()->setText(QStringLiteral("DLYJOB DLY(5)"));
+                 return trigger("Terminal", "Run Commands from Clipboard...");
+             }},
+            {"confirmed run without host is rejected", [] {
+                 auto* d = QApplication::activeModalWidget();
+                 if (!d || d->objectName() != QStringLiteral("qcmdConfirm")) return false;
+                 return click(d, "Run 1 Command");
+             }},
+            {"no host queue remains idle", [] {
+                 auto* w = main_window();
+                 if (!w || QApplication::activeModalWidget()) return false;
+                 auto* strip = w->findChild<QWidget*>(QStringLiteral("qcmdStatusStrip"));
+                 if (!strip || strip->isVisible()) fail("queue started without host QCMD");
+                 return true;
+             }},
+            {"exit", [] { return trigger("File", "Exit"); }},
         };
     } else if (scenario == "output-tray") {
         // Two printouts in the unsaved session's tray: the status bar says so,

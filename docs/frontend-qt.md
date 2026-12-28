@@ -392,3 +392,25 @@ than 1.
 As em34xxw's: no printer sessions, one global keymap. The colour
 3486/3487's monitor alignment is marked done by the model
 (docs/bringup-3486.md).
+
+## Experimental QCMD command queue
+
+The queue supports a single TN5250 display running English 24x80 OS/400
+V2R3 QCMD. Copy one CL command per line (up to 73 characters each).
+Enter QCMD partial display with detailed messages, history at Bottom and
+a blank command field. Select **Terminal > Run Commands from Clipboard…**
+(Ctrl+Shift+R, also in the screen context menu), review the read-only
+clipboard snapshot and confirm Run. Normal Paste (Ctrl+Shift+V) only types
+or navigates.
+
+The status bar shows queue progress and offers Cancel. The queue pauses
+for errors, ambiguous results and operator interaction. Return to the
+original empty QCMD field to enable Resume, which advances to the next
+command. A pause notice shows visible messages when they can be matched
+to the current command. Manual input or window deactivation stops active
+dispatch. A paused queue remains available for manual recovery. Session
+replacement or reset stops the queue. An already submitted command
+continues on the host.
+
+See [QCMD development and validation notes](qcmd-command-queue-plan.md)
+for the observed screen layout and history rules.

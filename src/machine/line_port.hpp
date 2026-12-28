@@ -19,6 +19,8 @@
 
 namespace em34xx {
 
+struct QcmdPanel;
+
 enum class LineKind {
     Twinax,   // IBM 5250 family: polled stations on a twinaxial cable
     Coax,     // IBM 3270 family: one terminal per coaxial port (3472, 3483)
@@ -53,6 +55,8 @@ public:
     virtual bool bridges_sessions() const { return false; }
     // Optional clipboard flow control; no feedback for raw/script/coax links.
     virtual PasteFeedback paste_feedback() const { return {}; }
+    // Optional same-thread recognized command panel; no raw screen export.
+    virtual bool qcmd_panel(QcmdPanel&) const { return false; }
     // The terminal was reset or switched off (Machine::reset(), power-off).
     // A host session belongs to one run of the terminal: sessions it was
     // using end here, and it meets new ones when it comes back, as on a
