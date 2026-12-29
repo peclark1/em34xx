@@ -67,7 +67,9 @@ bool file_in_folder(const std::string& file, const std::string& folder);
 void open_with_desktop(QWidget* owner, const std::string& path);
 
 // A toolbar or status glyph ("save", "orb-green"...) in every size drawn
-// (tools/gen_linux_assets.py, embedded under :/glyphs).
+// (tools/gen_linux_assets.py, embedded under :/glyphs). Its dark drawing
+// ("<name>-dark-<n>.png", light outlines) is drawn while the application
+// palette is dark; the orbs have one drawing for both.
 QIcon glyph(const char* name);
 
 } // namespace em34xx::qt

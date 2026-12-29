@@ -10,6 +10,7 @@
 // wrappers over it.
 #pragma once
 
+#include "app/attachments.hpp"
 #include "config/config.hpp"
 #include "host/twinax/twinax_link.hpp"
 #include "machine/coax_port.hpp"
@@ -44,37 +45,26 @@ private:
     telnet::TlsTrustHandler handler_;
 };
 
-// Builds the controller for a coax terminal with a TN3270 session behind it
-// (the CUT controller, in the em34xx_coax layer). The session endpoint is
-// the same host/port/TLS configuration a TN5250 session uses.
-using CoaxHostFactory = std::function<std::unique_ptr<CoaxHost>(const TelnetConfig&, std::string& error)>;
-
 class HostLink {
 public:
     // `base` is the start-up configuration (defaults for every setting a
-    // connect request does not give); the limits are the model's.
-    // `trust`: where set_tls_trust_handler() stores the handler; the bridge
-    // factory reads it from there (Application passes the same broker to
-    // both). Null: a private one, which a factory cannot see.
-    HostLink(Emulator& emu, AppConfig base, unsigned max_sessions, int max_printers, Tn5250HostFactory bridge,
-             std::shared_ptr<TlsTrustBroker> trust = nullptr);
+    // connect request does not give); `info` the terminal's model. `ctx`
+    // goes to every attachment's factory; set_tls_trust_handler() stores
+    // the handler in its broker (Application builds the first controller
+    // with the same context).
+    HostLink(Emulator& emu, AppConfig base, const ModelInfo& info, AttachmentContext ctx);
 
-    bool bridge_available() const { return static_cast<bool>(bridge_); }
-    // The controller for coax terminals; connect() picks it by the line.
-    void set_coax_factory(CoaxHostFactory f) { coax_ = std::move(f); }
     const AppConfig& base() const { return base_; }
     // The terminal became another model (Application::set_model): its name
-    // in the base configuration and its session limits, for the next
-    // connect().
-    void set_model(const std::string& name, unsigned max_sessions, int max_printers) {
-        base_.model = name;
-        max_sessions_ = max_sessions;
-        max_printers_ = max_printers;
+    // in the base configuration and its sessions, for the next connect().
+    void set_model(const ModelInfo& info) {
+        base_.model = info.name;
+        info_ = &info;
         has_last_ = false;   // another terminal: its profile is connected anew
     }
 
-    // Put the TN5250 bridge on the line with cfg's [twinax] and [tn5250]
-    // settings, replacing the current controller (its sessions close).
+    // Put cfg's attachment (AppConfig::attachment, for the terminal's line)
+    // on the line, replacing the current controller (its sessions close).
     // On success `message` describes what happens next.
     bool connect(const AppConfig& cfg, std::string& message, std::string& error);
     // The same from monitor-style arguments: {"connect", "HOST[:PORT]",
@@ -96,7 +86,7 @@ public:
     // (telnet/tls_trust.hpp): it runs on a session's I/O thread and may
     // block until the user decides. Applies to the next connect(); null
     // restores the configured behaviour. Any thread.
-    void set_tls_trust_handler(telnet::TlsTrustHandler fn) { trust_->set_handler(std::move(fn)); }
+    void set_tls_trust_handler(telnet::TlsTrustHandler fn) { ctx_.trust->set_handler(std::move(fn)); }
 
     // True while a controller that carries host sessions is on the line,
     // whatever its kind: what a front end's Disconnect / Reconnect follows.
@@ -110,15 +100,10 @@ public:
     std::vector<TwinaxSessionStatus> sessions() const;
 
 private:
-    bool connect_coax(const AppConfig& cfg, std::string& message, std::string& error);
-
     Emulator& emu_;
     AppConfig base_;
-    unsigned max_sessions_;
-    int max_printers_;
-    Tn5250HostFactory bridge_;
-    CoaxHostFactory coax_;
-    std::shared_ptr<TlsTrustBroker> trust_;
+    const ModelInfo* info_;
+    AttachmentContext ctx_;
     // What the terminal was last connected with (reconnect()).
     AppConfig last_;
     bool has_last_ = false;

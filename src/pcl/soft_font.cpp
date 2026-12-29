@@ -63,7 +63,7 @@ std::vector<uint8_t> decompress(const std::vector<uint8_t>& d, int width, int he
         for (int x = 0; x < width && i < d.size(); black = !black) {
             const int run = std::min<int>(d[i++], width - x);
             if (black)
-                std::fill(line.begin() + x, line.begin() + x + run, 255);
+                std::fill(line.begin() + x, line.begin() + x + run, uint8_t(255));
             x += run;
         }
         for (; repeat >= 0 && row < height; --repeat, ++row)

@@ -6,6 +6,7 @@
 
 #include <toml++/toml.hpp>
 
+#include <algorithm>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -412,27 +413,112 @@ const BuiltinRule kMac3270Overrides[] = {
     {"kpenter", "*", "3270:newline", false, ""},
 };
 
-// The rules of a built-in map with rules ("pcomm", "mac" or "tn5250"), in
-// order.
-std::vector<BuiltinRule> builtin_rules(const std::string& normalised) {
-    if (normalised == "tn5250") return std::vector<BuiltinRule>(std::begin(kTn5250Rules), std::end(kTn5250Rules));
-    if (normalised == "pcomm3270" || normalised == "mac3270") {
-        std::vector<BuiltinRule> rules(std::begin(kPcomm3270Rules), std::end(kPcomm3270Rules));
-        if (normalised == "mac3270")
-            for (BuiltinRule& r : rules)
-                for (const BuiltinRule& o : kMac3270Overrides)
-                    if (std::string(r.host) == o.host && std::string(r.mods) == o.mods) r = o;
-        return rules;
-    }
-    std::vector<BuiltinRule> rules(std::begin(kPcommRules), std::end(kPcommRules));
-    if (normalised == "mac") {
-        for (BuiltinRule& r : rules)
-            for (const BuiltinRule& o : kMacOverrides)
-                if (std::string(r.host) == o.host && std::string(r.mods) == o.mods &&
-                    std::string(r.keyboard) == o.keyboard)
-                    r = o;
+// "unicomp": the PCOMM map plus the assignments of the Unicomp PC/5250
+// keyboard, a 122-key PC keyboard whose 5250 keys send combinations of
+// 101-key codes for IBM Client Access [documented: "Unicomp PC/5250
+// Keyboard", Unicomp, 2001, figure 2 and its table]. The table's Client
+// Access defaults that differ from PCOMM are added: New Line on Shift+Right
+// Ctrl (the New Line key) and Rule on Alt+Page Down (the Pg Dn key's
+// legend). Its custom mappings for Record (Ctrl+Shift+3) and Play
+// (Ctrl+Shift+4) are added too. The rest of the table matches PCOMM. Not
+// carried over: Zoom (Alt+Insert; a Client Access window function, no
+// terminal key), and cent and bar on Ctrl+2 and Shift+Ctrl+2 (the key that
+// sent them is Scroll Lock on later production keyboards [observed by a
+// user]). PCOMM's Shift+Enter New Line and Ctrl+Home Rule stay. Each rule
+// replaces the PCOMM rule with the same host key, modifiers and keyboard,
+// or is added after them.
+const BuiltinRule kUnicompRules[] = {
+    {"rctrl", "shift", "newline", true, ""},
+    {"pagedown", "alt", "rule", false, ""},
+    {"3", "ctrl shift", "record", false, ""},
+    {"4", "ctrl shift", "play", false, ""},
+};
+
+// A built-in keymap: its rules are those of `parent` (if any) with `rules`
+// applied (a rule with the same host key, modifiers and keyboard as a
+// parent rule replaces it in place, others are appended), or `rules` alone.
+struct TemplateDef {
+    KeymapTemplate info;
+    const char* parent;
+    const BuiltinRule* rules;
+    size_t n_rules;
+};
+
+#define EM34XX_RULES(a) a, sizeof(a) / sizeof((a)[0])
+
+const TemplateDef kTemplates[] = {
+    {{"pcomm", "IBM Personal Communications", "PCOMM",
+      "IBM PCOMM's default 5250 keyboard: Right Ctrl Enter, Enter Field Exit, Esc Attn, Shift+F1-F12 F13-F24",
+      "documented: SC31-8206 1.8.1.2", "keymaps/pcomm-like.toml", "pcomm3270", true},
+     nullptr, EM34XX_RULES(kPcommRules)},
+    {{"mac", "IBM Personal Communications, Mac keyboard", "Mac",
+      "PCOMM for keyboards without a Right Ctrl: Return Enter, keypad Enter (fn+Return) Field Exit",
+      "ours, from PCOMM", "", "mac3270", true},
+     "pcomm", EM34XX_RULES(kMacOverrides)},
+    {{"unicomp", "Unicomp PC/5250 keyboard", "Unicomp PC/5250",
+      "PCOMM plus the Unicomp PC/5250 keys: New Line (Shift+Right Ctrl), Rule (Alt+Page Down), Record, Play",
+      "documented: Unicomp PC/5250 Keyboard, 2001", "keymaps/unicomp-pc5250.toml", "pcomm3270", true},
+     "pcomm", EM34XX_RULES(kUnicompRules)},
+    {{"tn5250", "tn5250", "tn5250",
+      "The tn5250 emulator's bindings: Return Enter, functions on Ctrl and Alt chords (no Right Ctrl or keypad)",
+      "documented: tn5250(1)", "keymaps/tn5250.toml", "pcomm3270", true},
+     nullptr, EM34XX_RULES(kTn5250Rules)},
+    {{"positional", "Positional", "positional",
+      "Every key presses the terminal key at the same position (Shift+F1-F12 F13-F24 on the 122-key keyboard)",
+      "ours", "keymaps/positional.toml", "", true},
+     nullptr, nullptr, 0},
+    {{"none", "None", "none", "No rules: keys press the terminal key at the same position", "ours", "", "", false},
+     nullptr, nullptr, 0},
+    {{"pcomm3270", "IBM Personal Communications 3270", "PCOMM 3270",
+      "IBM PCOMM/3270's default keyboard in the 3270 legends of the 122-key keyboard",
+      "documented: S20H-1773 5.1.2", "", "", false},
+     nullptr, EM34XX_RULES(kPcomm3270Rules)},
+    {{"mac3270", "IBM Personal Communications 3270, Mac keyboard", "Mac 3270",
+      "PCOMM/3270 for keyboards without a Right Ctrl: Return Enter, keypad Enter New Line", "ours, from PCOMM/3270",
+      "", "", false},
+     "pcomm3270", EM34XX_RULES(kMac3270Overrides)},
+};
+
+#undef EM34XX_RULES
+
+const TemplateDef* find_template_def(const std::string& name) {
+    const std::string n = normalise(name);
+    for (const TemplateDef& t : kTemplates)
+        if (n == normalise(t.info.id)) return &t;
+    return nullptr;
+}
+
+// The rules of a built-in map, in order.
+std::vector<BuiltinRule> builtin_rules(const TemplateDef& def) {
+    std::vector<BuiltinRule> rules;
+    if (def.parent) {
+        rules = builtin_rules(*find_template_def(def.parent));
+        for (size_t i = 0; i < def.n_rules; ++i) {
+            const BuiltinRule& o = def.rules[i];
+            auto same = [&](const BuiltinRule& r) {
+                return std::string(r.host) == o.host && std::string(r.mods) == o.mods &&
+                       std::string(r.keyboard) == o.keyboard;
+            };
+            auto it = std::find_if(rules.begin(), rules.end(), same);
+            if (it != rules.end()) *it = o;
+            else rules.push_back(o);
+        }
+    } else {
+        rules.assign(def.rules, def.rules + def.n_rules);
     }
     return rules;
+}
+
+std::string template_names(bool include_unlisted_bases) {
+    std::string out;
+    std::vector<std::string> names;
+    for (const TemplateDef& t : kTemplates)
+        if (t.info.listed || (include_unlisted_bases && std::string(t.info.id) == "none")) names.push_back(t.info.id);
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i) out += i + 1 == names.size() ? " or " : ", ";
+        out += "\"" + names[i] + "\"";
+    }
+    return out;
 }
 
 bool parse_mod_token(const std::string& tok, KeymapRule& r) {
@@ -641,16 +727,30 @@ std::vector<std::string> terminal_function_names() {
     return out;
 }
 
-bool builtin_keymap(const std::string& name, bool shift_fkeys, Keymap& out) {
+const std::vector<KeymapTemplate>& keymap_templates() {
+    static const std::vector<KeymapTemplate> list = [] {
+        std::vector<KeymapTemplate> v;
+        for (const TemplateDef& t : kTemplates) v.push_back(t.info);
+        return v;
+    }();
+    return list;
+}
+
+const KeymapTemplate* find_keymap_template(const std::string& name) {
     const std::string n = normalise(name);
-    if (n != "positional" && n != "pcomm" && n != "mac" && n != "tn5250" && n != "pcomm3270" && n != "mac3270" &&
-        n != "none")
-        return false;
+    for (const KeymapTemplate& t : keymap_templates())
+        if (n == normalise(t.id)) return &t;
+    return nullptr;
+}
+
+bool builtin_keymap(const std::string& name, bool shift_fkeys, Keymap& out) {
+    const TemplateDef* def = find_template_def(name);
+    if (!def) return false;
+    const std::string n = def->info.id;
     out = Keymap();
     if (n == "none") return true;
     if (shift_fkeys) add_shift_fkey_rules(out);
-    if (n == "positional") return true;
-    for (const BuiltinRule& b : builtin_rules(n)) {
+    for (const BuiltinRule& b : builtin_rules(*def)) {
         KeymapRule r;
         std::string bad;
         if (!host_key_from_name(b.host, r.hid) || !parse_mods(split_words(b.mods), r, bad) ||
@@ -664,9 +764,8 @@ bool builtin_keymap(const std::string& name, bool shift_fkeys, Keymap& out) {
 }
 
 std::string keymap_for_3270(const std::string& spec) {
-    const std::string n = normalise(spec);
-    if (n == "pcomm" || n == "tn5250") return "pcomm3270";
-    if (n == "mac") return "mac3270";
+    const KeymapTemplate* t = find_keymap_template(spec);
+    if (t && *t->map_3270) return t->map_3270;
     return spec;
 }
 
@@ -693,7 +792,7 @@ bool parse_keymap(const std::string& text, const std::string& origin, bool shift
         }
     }
     if (!builtin_keymap(base, shift_fkeys, out)) {
-        error = origin + ": base must be \"pcomm\", \"mac\", \"tn5250\", \"positional\" or \"none\"";
+        error = origin + ": base must be " + template_names(true);
         return false;
     }
     const toml::node* maps = root.get("map");
@@ -793,7 +892,8 @@ bool load_keymap(const std::string& spec, bool shift_fkeys, Keymap& out, std::st
     }
     std::ifstream f(spec, std::ios::binary);
     if (!f) {
-        error = "keymap '" + spec + "' is neither pcomm, mac, tn5250, positional nor a readable file";
+        error = "keymap '" + spec + "' is neither a built-in keymap (" + template_names(false) +
+                ") nor a readable file";
         return false;
     }
     std::ostringstream ss;
@@ -938,7 +1038,7 @@ namespace {
 KeymapFile builtin_keymap_file(const std::string& name) {
     KeymapFile f;
     f.base = "positional";
-    for (const BuiltinRule& b : builtin_rules(name)) {
+    for (const BuiltinRule& b : builtin_rules(*find_template_def(name))) {
         KeymapEntry e;
         uint32_t hid = 0;
         e.host = host_key_from_name(b.host, hid) ? host_key_name(hid) : b.host;
@@ -952,18 +1052,149 @@ KeymapFile builtin_keymap_file(const std::string& name) {
 }
 } // namespace
 
-KeymapFile pcomm_keymap_file() { return builtin_keymap_file("pcomm"); }
-KeymapFile mac_keymap_file() { return builtin_keymap_file("mac"); }
-KeymapFile tn5250_keymap_file() { return builtin_keymap_file("tn5250"); }
+bool keymap_template_file(const std::string& name, KeymapFile& out) {
+    const TemplateDef* def = find_template_def(name);
+    if (!def) return false;
+    const std::string id = def->info.id;
+    if (id == "none" || id == "positional") {
+        out = KeymapFile();
+        out.base = id;
+        return true;
+    }
+    out = builtin_keymap_file(id);
+    return true;
+}
+
+std::vector<const KeymapTemplate*> keymap_layout_choices(const std::string& current) {
+    std::vector<const KeymapTemplate*> out;
+    for (const KeymapTemplate& t : keymap_templates())
+        if (t.listed) out.push_back(&t);
+    const KeymapTemplate* cur = find_keymap_template(current);
+    if (cur && !cur->listed) out.push_back(cur);
+    return out;
+}
+
+namespace {
+// What every key does under two keymaps is the same: for each keyboard type,
+// host key named by a rule and host modifier state, the rule found presses
+// the same stroke (or the key at the same position: no rule and a
+// "positional" rule do that alike) and is a tap key or not alike.
+bool same_behaviour(const Keymap& a, const Keymap& b) {
+    std::vector<uint32_t> hids;
+    for (const Keymap* km : {&a, &b})
+        for (const KeymapRule& r : km->rules()) hids.push_back(r.hid);
+    std::sort(hids.begin(), hids.end());
+    hids.erase(std::unique(hids.begin(), hids.end()), hids.end());
+    for (KeyboardType type : {KeyboardType::Terminal122, KeyboardType::Enhanced}) {
+        const size_t ti = size_t(type_index(type));
+        for (uint32_t hid : hids)
+            for (unsigned mods = 0; mods < 0x40; ++mods) {
+                const KeymapRule* ra = a.find(type, hid, uint8_t(mods));
+                const KeymapRule* rb = b.find(type, hid, uint8_t(mods));
+                const bool pa = !ra || ra->positional, pb = !rb || rb->positional;
+                if (pa != pb || (ra && ra->tap) != (rb && rb->tap)) return false;
+                if (!pa && ra->to[ti] != rb->to[ti]) return false;
+            }
+    }
+    return true;
+}
+
+bool same_behaviour(const KeymapFile& a, const KeymapFile& b) {
+    for (bool shift_fkeys : {true, false}) {
+        Keymap ka, kb;
+        std::string error;
+        if (!parse_keymap(keymap_file_to_toml(a), "a", shift_fkeys, ka, error)) return false;
+        if (!parse_keymap(keymap_file_to_toml(b), "b", shift_fkeys, kb, error)) return false;
+        if (!same_behaviour(ka, kb)) return false;
+    }
+    return true;
+}
+
+// Which entries of `file` are in a longest common subsequence with `base`
+// (in order), and which of base's are not.
+void common_entries(const std::vector<KeymapEntry>& file, const std::vector<KeymapEntry>& base,
+                    std::vector<bool>& file_common, std::vector<bool>& base_common) {
+    const size_t n = file.size(), m = base.size();
+    std::vector<std::vector<uint16_t>> len(n + 1, std::vector<uint16_t>(m + 1, 0));
+    for (size_t i = n; i-- > 0;)
+        for (size_t j = m; j-- > 0;)
+            len[i][j] = file[i] == base[j] ? uint16_t(len[i + 1][j + 1] + 1)
+                                           : std::max(len[i + 1][j], len[i][j + 1]);
+    file_common.assign(n, false);
+    base_common.assign(m, false);
+    for (size_t i = 0, j = 0; i < n && j < m;) {
+        if (file[i] == base[j]) {
+            file_common[i++] = base_common[j++] = true;
+        } else if (len[i + 1][j] >= len[i][j + 1]) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+}
+} // namespace
+
+bool simplify_keymap_file(KeymapFile& file) {
+    if (normalise(file.base) != "positional") return false;
+    // Only a shorter file is simpler: a positional file with a rule or two
+    // stays as it is, not a layout and every one of its rules removed.
+    KeymapFile best = file;
+    bool found = false;
+    for (const KeymapTemplate& t : keymap_templates()) {
+        const std::string id = t.id;
+        if (!t.listed || id == "positional") continue;
+        const KeymapFile tf = builtin_keymap_file(id);
+        std::vector<bool> file_common, base_common;
+        common_entries(file.entries, tf.entries, file_common, base_common);
+        // The template's rules the file has, with the file's other rules
+        // (edited, added or moved ones) after them as its own changes.
+        KeymapFile c;
+        c.base = id;
+        for (size_t i = 0; i < file.entries.size(); ++i)
+            if (!file_common[i]) c.entries.push_back(file.entries[i]);
+        std::vector<KeymapFile> candidates{c};
+        // Rules of the template the file removed: their keys go back to
+        // the key at the same position, if that is what the file does. A
+        // rule the file edited (one of its changes is for the same key,
+        // modifiers and keyboard) was replaced, not removed. The positional
+        // rules come first, so that a change of the file's own for the same
+        // key, which comes later, still takes precedence.
+        KeymapFile r;
+        r.base = id;
+        for (size_t j = 0; j < tf.entries.size(); ++j) {
+            if (base_common[j]) continue;
+            const KeymapEntry& rule = tf.entries[j];
+            const bool replaced = std::any_of(c.entries.begin(), c.entries.end(), [&](const KeymapEntry& e) {
+                return e.host == rule.host && e.mods == rule.mods && e.keyboard == rule.keyboard;
+            });
+            if (replaced) continue;
+            KeymapEntry e = rule;
+            e.to = "positional";
+            e.shift.clear();
+            e.alt.clear();
+            e.tap = false;
+            r.entries.push_back(e);
+        }
+        if (!r.entries.empty()) {
+            r.entries.insert(r.entries.end(), c.entries.begin(), c.entries.end());
+            candidates.push_back(r);
+        }
+        for (const KeymapFile& cand : candidates) {
+            if (cand.entries.size() >= best.entries.size()) continue;
+            if (!same_behaviour(cand, file)) continue;
+            best = cand;
+            found = true;
+        }
+    }
+    if (!found) return false;
+    file = best;
+    return true;
+}
 
 std::string keymap_base_text(const std::string& base) {
-    if (base == "positional")
-        return "Keys not listed press the terminal key at the same position; Shift+F1..F12 enter F13..F24 on the "
-               "122-key keyboard.";
-    if (base == "pcomm") return "Keys not listed follow the built-in PCOMM layout (base \"pcomm\").";
-    if (base == "mac") return "Keys not listed follow the built-in Mac layout (base \"mac\").";
-    if (base == "tn5250") return "Keys not listed follow the built-in tn5250 layout (base \"tn5250\").";
-    return "Keys not listed press the terminal key at the same position.";
+    const KeymapTemplate* t = find_keymap_template(base);
+    if (!t || std::string(t->id) == "none") return "Keys without a rule here press the terminal key at the same position.";
+    return std::string(t->summary) + ". The rules listed here are added to it and take precedence.";
 }
 
 // --- Engine ------------------------------------------------------------------

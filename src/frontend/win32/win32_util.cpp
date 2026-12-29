@@ -274,7 +274,7 @@ bool file_in_folder(const std::string& file, const std::string& folder) {
     const size_t slash = parent.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return false;
     parent.resize(slash + 1);   // with the separator: "C:\" stays a root
-    BY_HANDLE_FILE_INFORMATION a, b;
+    BY_HANDLE_FILE_INFORMATION a{}, b{};
     if (!directory_id(parent, a) || !directory_id(widen(folder), b)) return false;
     return a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh &&
            a.nFileIndexLow == b.nFileIndexLow;

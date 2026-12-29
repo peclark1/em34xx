@@ -182,6 +182,7 @@ enum class Key : uint8_t {
     Attention,
     SysReq,
     Hex,               // hexadecimal entry: the next two data keys are hex digits (FR 16.2.3.5)
+    TestRequest,
 };
 
 inline const char* key_name(Key k) {
@@ -209,6 +210,7 @@ inline const char* key_name(Key k) {
     case Key::Attention: return "Attention";
     case Key::SysReq: return "SysReq";
     case Key::Hex: return "Hex";
+    case Key::TestRequest: return "TestRequest";
     }
     return "?";
 }
@@ -220,6 +222,18 @@ enum class KeyResult : uint8_t {
     Ignored,           // e.g. data key while the keyboard is locked
     Error,             // operator error posted (see Indicators::error_code);
                        // an alarm has been queued for take_alarms()
+};
+
+// Pointing-device events as the display reports them to its controller (FR
+// chapter 17): a button pressed, released or double-clicked, with the
+// keyboard's Shift state and the character position under the pointer.
+enum class PointerButton : uint8_t { Left, Right, Middle };
+enum class PointerAction : uint8_t { Press, Release, DoubleClick };
+struct PointerEvent {
+    PointerButton button = PointerButton::Left;
+    PointerAction action = PointerAction::Press;
+    bool shift = false;
+    int row = 0, col = 0;            // 0-based
 };
 
 // ---------------------------------------------------------------------------
@@ -306,6 +320,9 @@ public:
     virtual KeyResult key_data(uint8_t ebcdic) = 0;
     virtual KeyResult key_function(Key key) = 0;
     virtual KeyResult key_aid(Aid aid) = 0;
+    // The controller's default processing of a mouse button event (FR
+    // chapter 17).
+    virtual KeyResult pointer_event(const PointerEvent& ev) = 0;
 
     // --- host replies ---
     // The engine produces inbound records (AID replies, query replies,

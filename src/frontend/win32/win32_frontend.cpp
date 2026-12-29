@@ -5,6 +5,7 @@
 #include "app/host_link.hpp"
 #include "config/profile.hpp"
 #include "frontend/win32/resource.h"
+#include "frontend/win32/win32_dark.hpp"
 #include "frontend/win32/win32_dialogs.hpp"
 #include "frontend/win32/win32_output_tray.hpp"
 #include "frontend/win32/win32_util.hpp"
@@ -22,6 +23,9 @@
 
 #include <commctrl.h>
 #include <shellapi.h>
+#include <uxtheme.h>
+#include <vssym32.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <atomic>
@@ -30,6 +34,8 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <initializer_list>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -262,6 +268,12 @@ private:
     bool create_window(std::string& error);
     void create_bars();
     void build_toolbar_images();
+    // Follow Windows' app colour (light or dark): the title bar, the bars and
+    // their glyphs. At start (`always`), then only when it has changed.
+    void apply_theme(bool always);
+    // The status bar while dark: painted here, whole (status_proc).
+    void paint_status_dark();
+    static LRESULT CALLBACK status_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref);
     void layout();
     RECT display_rect() const;
     void size_for_zoom(bool keep_position);
@@ -274,8 +286,23 @@ private:
 
     void key(UINT msg, WPARAM wp, LPARAM lp);
     void release_keys();
+    // The mouse selects text, unless the profile plugs a mouse into the
+    // terminal (Profile::pointing_device; docs/frontend-win32.md, "Mouse").
+    // Then the host's mouse is that mouse, Shift+drag selects text and
+    // Shift+right click opens the menu. The terminal's pointer follows the host's while that is over the picture
+    // (PointerSink::pointer_at; the mouse still sends relative movement),
+    // and is parked when the host's leaves it. A press outside the picture
+    // is not passed on; a release always is. Double clicks arrive as two
+    // presses (no CS_DBLCLKS): the terminal times its own.
+    void mouse_move(LPARAM lp);
+    void mouse_button(unsigned bit, bool down, LPARAM lp);
+    void mouse_left();
+    bool raster_point(int x, int y, double& fx, double& fy) const;
+    bool terminal_mouse();
     void paste_clipboard(PasteMode mode = PasteMode::Auto);
     void copy_screen(bool entire);
+    // The picture as drawn (status row and cursor included, no selection) as a bitmap.
+    void copy_image();
     void select_all_text();
     ScreenArea selection_area() const;
     void clear_selection();
@@ -290,13 +317,13 @@ private:
     // session's) tray (docs/output-tray.md).
     void follow_tray();
     void update_ui_state();
-    void draw_status_icons(const DRAWITEMSTRUCT& di);
+    void draw_status_icons(HDC dc);
     RECT session_icon_rect(unsigned session) const;
     // How many sessions the status bar shows: the profile's terminal's (or
     // the running terminal's when no profile is open).
     unsigned session_count() const;
     SessionIndicator session_indicator(unsigned session, const std::vector<TwinaxSessionStatus>& all) const;
-    std::string tls_state_text(const TwinaxSessionStatus* s) const;
+    std::string tls_state_text(unsigned i, const TwinaxSessionStatus* s) const;
 
     // Apply the profile's terminal settings (display subtype, scan lines).
     // `rebuilt`: the change was visible to the firmware or the host, so the
@@ -309,6 +336,8 @@ private:
     enum class ModelSwitch { Same, Switched, Failed };
     // Restart the emulator as the profile's model when it is another one.
     ModelSwitch switch_model(const Profile& p);
+    // The running terminal's pointing device as a profile names it ("" = none).
+    std::string pointing_device();
     // Apply the profile's terminal settings, then connect: after a power
     // cycle (as switching the terminal on) or, with power_cycle false, by
     // plugging the controller in with the terminal running.
@@ -346,6 +375,8 @@ private:
     HIMAGELIST status_images_ = nullptr;
     int status_icon_ = 16;           // status glyph size (px)
     HFONT font_ = nullptr;
+    bool dark_ = false;              // Windows runs apps dark: dark bars and glyph strips
+    bool light_glyphs_ = false;      // the glyph strips drawn for dark bars: dark_, or a dark high contrast
     UINT dpi_ = 96;
 
     Framebuffer fb_;
@@ -363,6 +394,9 @@ private:
     std::vector<uint32_t> image_;
     int img_w_ = 0, img_h_ = 0;
     RECT img_rect_{};     // where the image is in the client area
+    unsigned mouse_buttons_ = 0;     // 1 left, 2 right, 4 middle, as sent
+    bool over_picture_ = false;      // the host's pointer, as last seen
+    bool tracking_leave_ = false;    // TrackMouseEvent(TME_LEAVE) armed
     int base_w_ = 640, base_h_ = 480;   // presented frame size (aspect-corrected)
     bool dirty_ = true;
     bool raster_timer_ = false;
@@ -448,14 +482,113 @@ HIMAGELIST load_strip(HINSTANCE inst, int id, int size, int count) {
     if (bmp) DeleteObject(bmp);
     return il;
 }
+
+// The menu bar while dark. Windows draws it light whatever the app mode; a
+// window may draw it itself through two undocumented messages that
+// DefWindowProc sends before it draws: WM_UAHDRAWMENU (the bar's
+// background) and WM_UAHDRAWMENUITEM (one item). Their layouts below are
+// those Win32 programs that draw a dark menu bar use.
+constexpr UINT WM_UAHDRAWMENU = 0x0091;
+constexpr UINT WM_UAHDRAWMENUITEM = 0x0092;
+
+struct UahMenu {
+    HMENU hmenu;
+    HDC hdc;
+    DWORD flags;
+};
+
+struct UahMenuItem {
+    int position;
+    DWORD metrics[8];        // UAHMENUITEMMETRICS: the bar's or a pop-up's sizes
+    DWORD popup_metrics[5];  // UAHMENUPOPUPMETRICS
+};
+
+struct UahDrawMenuItem {
+    DRAWITEMSTRUCT dis;
+    UahMenu um;
+    UahMenuItem umi;
+};
+
+// The menu bar's rectangle in window coordinates.
+bool menu_bar_rect(HWND h, RECT& bar) {
+    MENUBARINFO mbi;
+    ZeroMemory(&mbi, sizeof mbi);
+    mbi.cbSize = sizeof mbi;
+    if (!GetMenuBarInfo(h, OBJID_MENU, 0, &mbi)) return false;
+    RECT w;
+    GetWindowRect(h, &w);
+    bar = mbi.rcBar;
+    OffsetRect(&bar, -w.left, -w.top);
+    return true;
+}
+
+void paint_dark_menu_bar(HWND h, const UahMenu& um) {
+    RECT bar;
+    if (menu_bar_rect(h, bar)) fill(um.hdc, bar, kDarkBar);
+}
+
+void paint_dark_menu_item(HWND h, const UahDrawMenuItem& item) {
+    wchar_t text[256] = {};
+    MENUITEMINFOW mii;
+    ZeroMemory(&mii, sizeof mii);
+    mii.cbSize = sizeof mii;
+    mii.fMask = MIIM_STRING;
+    mii.dwTypeData = text;
+    mii.cch = UINT(std::size(text) - 1);
+    GetMenuItemInfoW(item.um.hmenu, UINT(item.umi.position), TRUE, &mii);
+
+    const UINT state = item.dis.itemState;
+    const bool disabled = (state & (ODS_INACTIVE | ODS_GRAYED | ODS_DISABLED)) != 0;
+    COLORREF back = kDarkBar;
+    if (state & ODS_SELECTED) back = kDarkPressed;
+    else if (state & ODS_HOTLIGHT) back = kDarkHot;
+    fill(item.um.hdc, item.dis.rcItem, back);
+
+    DWORD flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
+    if (state & ODS_NOACCEL) flags |= DT_HIDEPREFIX;
+    RECT r = item.dis.rcItem;
+    // Drawn with the theme's menu font, as the light bar is.
+    if (HTHEME theme = OpenThemeData(h, L"Menu")) {
+        DTTOPTS opts;
+        ZeroMemory(&opts, sizeof opts);
+        opts.dwSize = sizeof opts;
+        opts.dwFlags = DTT_TEXTCOLOR;
+        opts.crText = disabled ? kDarkTextDisabled : kDarkText;
+        DrawThemeTextEx(theme, item.um.hdc, MENU_BARITEM, MBI_NORMAL, text, -1, flags, &r, &opts);
+        CloseThemeData(theme);
+    } else {
+        const int mode = SetBkMode(item.um.hdc, TRANSPARENT);
+        const COLORREF old = SetTextColor(item.um.hdc, disabled ? kDarkTextDisabled : kDarkText);
+        DrawTextW(item.um.hdc, text, -1, &r, flags);
+        SetTextColor(item.um.hdc, old);
+        SetBkMode(item.um.hdc, mode);
+    }
+}
+
+// Under the bar Windows draws a light line, in the frame, outside both the
+// bar and the client area: painted over after the frame is drawn.
+void paint_dark_menu_line(HWND h) {
+    RECT c, w;
+    GetClientRect(h, &c);
+    MapWindowPoints(h, nullptr, reinterpret_cast<POINT*>(&c), 2);
+    GetWindowRect(h, &w);
+    OffsetRect(&c, -w.left, -w.top);
+    RECT line = c;
+    line.bottom = c.top;
+    line.top = c.top - 1;
+    if (HDC dc = GetWindowDC(h)) {
+        fill(dc, line, kDarkBar);
+        ReleaseDC(h, dc);
+    }
+}
 } // namespace
 
 void Win32Frontend::build_toolbar_images() {
     const int size = dpi_ >= 168 ? 32 : dpi_ >= 120 ? 24 : 16;
     HIMAGELIST il = load_strip(launch_.instance,
-                               size == 32   ? IDB_TOOLBAR32
-                               : size == 24 ? IDB_TOOLBAR24
-                                            : IDB_TOOLBAR16,
+                               size == 32   ? (light_glyphs_ ? IDB_TOOLBAR32_DARK : IDB_TOOLBAR32)
+                               : size == 24 ? (light_glyphs_ ? IDB_TOOLBAR24_DARK : IDB_TOOLBAR24)
+                                            : (light_glyphs_ ? IDB_TOOLBAR16_DARK : IDB_TOOLBAR16),
                                size, kToolImages);
     SendMessageW(toolbar_, TB_SETIMAGELIST, 0, reinterpret_cast<LPARAM>(il));
     if (images_) ImageList_Destroy(images_);
@@ -463,9 +596,9 @@ void Win32Frontend::build_toolbar_images() {
     // The status glyphs follow the text height: 16 px up to 144 dpi.
     status_icon_ = dpi_ >= 192 ? 32 : dpi_ >= 144 ? 24 : 16;
     HIMAGELIST sl = load_strip(launch_.instance,
-                               status_icon_ == 32   ? IDB_STATUS32
-                               : status_icon_ == 24 ? IDB_STATUS24
-                                                    : IDB_STATUS16,
+                               status_icon_ == 32   ? (light_glyphs_ ? IDB_STATUS32_DARK : IDB_STATUS32)
+                               : status_icon_ == 24 ? (light_glyphs_ ? IDB_STATUS24_DARK : IDB_STATUS24)
+                                                    : (light_glyphs_ ? IDB_STATUS16_DARK : IDB_STATUS16),
                                status_icon_, kStatusImages);
     if (status_images_) ImageList_Destroy(status_images_);
     status_images_ = sl;
@@ -486,6 +619,7 @@ void Win32Frontend::create_bars() {
     SendMessageW(toolbar_, TB_SETEXTENDEDSTYLE, 0, TBSTYLE_EX_DOUBLEBUFFER);
     status_ = CreateWindowExW(0, STATUSCLASSNAMEW, nullptr, WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, 0, 0, 0, 0, h,
                               nullptr, launch_.instance, nullptr);
+    SetWindowSubclass(status_, &Win32Frontend::status_proc, 1, reinterpret_cast<DWORD_PTR>(this));
     // One tooltip per session indicator (state, host, TLS).
     tips_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                             CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, h, nullptr, launch_.instance,
@@ -535,6 +669,121 @@ void Win32Frontend::create_bars() {
     }
     SendMessageW(toolbar_, TB_ADDBUTTONS, WPARAM(buttons.size()), reinterpret_cast<LPARAM>(buttons.data()));
     SendMessageW(toolbar_, TB_AUTOSIZE, 0, 0);
+    apply_theme(true);
+}
+
+void Win32Frontend::apply_theme(bool always) {
+    const bool dark = dark_mode_supported() && dark_mode_enabled();
+    // Changing the theme of the title bar and the status bar may itself
+    // bring theme messages: nothing to do unless the choice has changed.
+    const bool light_glyphs = dark || high_contrast_dark();
+    if (!always && dark == dark_ && light_glyphs == light_glyphs_) return;
+    const bool changed = dark != dark_;
+    dark_ = dark;
+    light_glyphs_ = light_glyphs;
+    HWND h = hwnd_.load();
+    dark_title_bar(h, dark_);
+    dark_menus(dark_);
+    if (changed) DrawMenuBar(h);
+    // A shown window's caption is drawn again only with its frame.
+    if (changed && IsWindowVisible(h))
+        SetWindowPos(h, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    // The toolbar's etched top line is drawn light: none while dark.
+    const LONG_PTR style = GetWindowLongPtrW(toolbar_, GWL_STYLE);
+    SetWindowLongPtrW(toolbar_, GWL_STYLE, dark_ ? style | CCS_NODIVIDER : style & ~LONG_PTR(CCS_NODIVIDER));
+    SetWindowPos(toolbar_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    // Tooltips (the toolbar's and the status bar's): Windows' own dark
+    // tooltips are the DarkMode_Explorer theme; nullptr, the class's default.
+    for (HWND tip : {reinterpret_cast<HWND>(SendMessageW(toolbar_, TB_GETTOOLTIPS, 0, 0)), tips_})
+        if (tip) SetWindowTheme(tip, dark_ ? L"DarkMode_Explorer" : nullptr, nullptr);
+    // The toolbar is custom-drawn (WM_NOTIFY) and the status bar painted
+    // whole (status_proc) while dark; both stay themed controls.
+    build_toolbar_images();
+    layout();
+    RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+}
+
+// The status bar while dark. The control, themed or not, has no dark
+// drawing of its own (a themed one ignores SB_SETBKCOLOR; an unthemed one
+// draws its size grip on a light square), so its whole client area is
+// painted here from what the control holds: the parts' rectangles and the
+// texts sent to it. The control keeps its texts and its size grip's hit
+// test.
+void Win32Frontend::paint_status_dark() {
+    PAINTSTRUCT ps;
+    HDC wdc = BeginPaint(status_, &ps);
+    RECT c;
+    GetClientRect(status_, &c);
+    HDC dc = wdc ? CreateCompatibleDC(wdc) : nullptr;
+    HBITMAP bmp = dc && c.right > 0 && c.bottom > 0 ? CreateCompatibleBitmap(wdc, c.right, c.bottom) : nullptr;
+    if (bmp) {
+        const HGDIOBJ old_bmp = SelectObject(dc, bmp);
+        fill(dc, c, kDarkBar);
+        RECT part[3] = {};
+        for (int i = 0; i < 3; ++i) SendMessageW(status_, SB_GETRECT, WPARAM(i), reinterpret_cast<LPARAM>(&part[i]));
+        const HGDIOBJ old_font =
+            SelectObject(dc, font_ ? static_cast<HGDIOBJ>(font_) : GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, kDarkText);
+        for (int i = 0; i < 2; ++i) {
+            // The control's own text for the part.
+            std::wstring text(LOWORD(SendMessageW(status_, SB_GETTEXTLENGTHW, WPARAM(i), 0)), L'\0');
+            if (!text.empty()) {
+                std::vector<wchar_t> buf(text.size() + 1);
+                SendMessageW(status_, SB_GETTEXTW, WPARAM(i), reinterpret_cast<LPARAM>(buf.data()));
+                text.assign(buf.data());
+            }
+            RECT r = part[i];
+            r.left += scale_px(4, dpi_);
+            r.right -= scale_px(4, dpi_);
+            if (text.empty() || r.right <= r.left) continue;
+            DrawTextW(dc, text.c_str(), int(text.size()), &r,
+                      DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        SelectObject(dc, old_font);
+        // The dividers the light bar shows after the profile name and, when
+        // there is one, after the printout note.
+        const int inset = scale_px(3, dpi_);
+        const int line = std::max(1, scale_px(1, dpi_));
+        for (int i = 0; i < 2; ++i) {
+            if (i == 1 && tray_note_.empty()) continue;
+            fill(dc, RECT{part[i].right - line, c.top + inset, part[i].right, c.bottom - inset}, kDarkDivider);
+        }
+        draw_status_icons(dc);
+        // The size grip: three rows of dots in the corner; none on a
+        // maximised window, as on the light bar.
+        if (!IsZoomed(hwnd_.load())) {
+            const int dot = std::max(1, scale_px(2, dpi_));
+            const int step = 2 * dot;
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col <= row; ++col) {
+                    const int x = c.right - (col + 1) * step;
+                    const int y = c.bottom - (row - col + 1) * step;
+                    fill(dc, RECT{x, y, x + dot, y + dot}, kDarkGrip);
+                }
+        }
+        BitBlt(wdc, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old_bmp);
+        DeleteObject(bmp);
+    }
+    if (dc) DeleteDC(dc);
+    EndPaint(status_, &ps);
+}
+
+LRESULT CALLBACK Win32Frontend::status_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
+    Win32Frontend* self = reinterpret_cast<Win32Frontend*>(ref);
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, &Win32Frontend::status_proc, id);
+    } else if (self && self->dark_ && hwnd == self->status_) {
+        if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_PAINT && !wp) {
+            self->paint_status_dark();
+            return 0;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
 // Status bar: the profile name on the left; on the right, per session an
@@ -593,6 +842,9 @@ void Win32Frontend::layout() {
         SendMessageW(tips_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
     }
     last_status_text_.clear();
+    // Dark, the bar is painted whole here: all of it again, so the dividers
+    // and the size grip move with its edges.
+    if (dark_) InvalidateRect(status_, nullptr, FALSE);
     dirty_ = true;
     schedule_render();
 }
@@ -612,12 +864,12 @@ RECT Win32Frontend::session_icon_rect(unsigned session) const {
     return RECT{x0, y0, x0 + pair, y0 + status_icon_};
 }
 
-void Win32Frontend::draw_status_icons(const DRAWITEMSTRUCT& di) {
-    if (!status_images_ || di.itemID != 2) return;
+void Win32Frontend::draw_status_icons(HDC dc) {
+    if (!status_images_) return;
     for (unsigned i = 0; i < shown_sessions_; ++i) {
         const RECT r = session_icon_rect(i);
-        ImageList_Draw(status_images_, indicators_[i].orb, di.hDC, r.left, r.top, ILD_TRANSPARENT);
-        ImageList_Draw(status_images_, indicators_[i].lock, di.hDC, r.left + status_icon_ + status_gap(dpi_), r.top,
+        ImageList_Draw(status_images_, indicators_[i].orb, dc, r.left, r.top, ILD_TRANSPARENT);
+        ImageList_Draw(status_images_, indicators_[i].lock, dc, r.left + status_icon_ + status_gap(dpi_), r.top,
                        ILD_TRANSPARENT);
     }
 }
@@ -773,6 +1025,29 @@ void Win32Frontend::paint() {
     for (RECT& r : parts)
         if (r.right > r.left && r.bottom > r.top) FillRect(dc, &r, black);
     if (img_w_ > 0 && img_h_ > 0 && image_.size() >= size_t(img_w_) * size_t(img_h_)) {
+        // The selection is a translucent blue over the text, as in the Qt
+        // and Cocoa front ends: inverting it made a one-cell selection look
+        // like the terminal's cursor.
+        const std::vector<uint32_t>* pixels = &image_;
+        std::vector<uint32_t> shaded;
+        if (selection_.active()) {
+            const auto a = selection_.highlight(selection_area());
+            const int x0 = std::max(0, int(a.x) - int(img_rect_.left));
+            const int y0 = std::max(0, int(a.y) - int(img_rect_.top));
+            const int x1 = std::min(img_w_, int(a.x + a.w + 0.5) - int(img_rect_.left));
+            const int y1 = std::min(img_h_, int(a.y + a.h + 0.5) - int(img_rect_.top));
+            shaded = image_;
+            static constexpr unsigned kAlpha = 95, kR = 100, kG = 170, kB = 255;   // of 255
+            for (int y = y0; y < y1; ++y)
+                for (int x = x0; x < x1; ++x) {
+                    uint32_t& p = shaded[size_t(y) * size_t(img_w_) + size_t(x)];
+                    const auto mix = [](unsigned under, unsigned over) {
+                        return (under * (255 - kAlpha) + over * kAlpha + 127) / 255;
+                    };
+                    p = (mix((p >> 16) & 0xFF, kR) << 16) | (mix((p >> 8) & 0xFF, kG) << 8) | mix(p & 0xFF, kB);
+                }
+            pixels = &shaded;
+        }
         BITMAPINFO bi;
         ZeroMemory(&bi, sizeof bi);
         bi.bmiHeader.biSize = sizeof bi.bmiHeader;
@@ -782,16 +1057,77 @@ void Win32Frontend::paint() {
         bi.bmiHeader.biBitCount = 32;
         bi.bmiHeader.biCompression = BI_RGB;
         SetDIBitsToDevice(dc, img_rect_.left, img_rect_.top, DWORD(img_w_), DWORD(img_h_), 0, 0, 0, UINT(img_h_),
-                          image_.data(), &bi, DIB_RGB_COLORS);
+                          pixels->data(), &bi, DIB_RGB_COLORS);
     } else {
         FillRect(dc, &d, black);
     }
-    if (selection_.active()) {
-        const auto a = selection_.highlight(selection_area());
-        RECT sel{LONG(a.x), LONG(a.y), LONG(a.x + a.w + 0.5), LONG(a.y + a.h + 0.5)};
-        InvertRect(dc, &sel);
-    }
     EndPaint(h, &ps);
+}
+
+// ---------------------------------------------------------------------------
+// Mouse
+
+bool Win32Frontend::terminal_mouse() {
+    return emu_->with_machine([](Machine& m) { return m.pointer() != nullptr; });
+}
+
+// A client-area point as fractions of the display raster: the picture is
+// drawn at img_rect_ (img_w_ x img_h_ pixels), the raster inside the tube's
+// border (Framebuffer::border_x/y). False outside the raster.
+bool Win32Frontend::raster_point(int x, int y, double& fx, double& fy) const {
+    if (img_w_ <= 0 || img_h_ <= 0 || fb_.width <= 0 || fb_.height <= 0) return false;
+    const double ox = double(x - img_rect_.left) / img_w_;
+    const double oy = double(y - img_rect_.top) / img_h_;
+    fx = (ox - fb_.border_x) / (1.0 - 2.0 * fb_.border_x);
+    fy = (oy - fb_.border_y) / (1.0 - 2.0 * fb_.border_y);
+    return fx >= 0.0 && fx < 1.0 && fy >= 0.0 && fy < 1.0;
+}
+
+void Win32Frontend::mouse_left() {
+    if (!over_picture_) return;
+    over_picture_ = false;
+    emu_->with_machine([&](Machine& m) {
+        if (PointerSink* p = m.pointer()) p->pointer_left();
+    });
+}
+
+void Win32Frontend::mouse_move(LPARAM lp) {
+    if (!tracking_leave_) {
+        TRACKMOUSEEVENT t{};
+        t.cbSize = sizeof t;
+        t.dwFlags = TME_LEAVE;
+        t.hwndTrack = hwnd_.load();
+        tracking_leave_ = TrackMouseEvent(&t) != FALSE;
+    }
+    double fx = 0.0, fy = 0.0;
+    if (!raster_point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), fx, fy)) {
+        mouse_left();   // onto the border, the toolbar or the status bar
+        return;
+    }
+    over_picture_ = true;
+    const unsigned buttons = mouse_buttons_;
+    emu_->with_machine([&](Machine& m) {
+        if (PointerSink* p = m.pointer()) p->pointer_at(fx, fy, buttons);
+    });
+}
+
+void Win32Frontend::mouse_button(unsigned bit, bool down, LPARAM lp) {
+    double fx = 0.0, fy = 0.0;
+    const bool inside = raster_point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), fx, fy);
+    if (down && !inside) return;
+    if (!down && !(mouse_buttons_ & bit)) return;
+    if (down) mouse_buttons_ |= bit;
+    else mouse_buttons_ &= ~bit;
+    // Keep the release coming to this window if the pointer leaves it.
+    if (down && GetCapture() != hwnd_.load()) SetCapture(hwnd_.load());
+    if (!mouse_buttons_ && GetCapture() == hwnd_.load()) ReleaseCapture();
+    const unsigned buttons = mouse_buttons_;
+    emu_->with_machine([&](Machine& m) {
+        PointerSink* p = m.pointer();
+        if (!p) return;
+        if (inside) p->pointer_at(fx, fy, buttons);
+        else p->pointer_event(0, 0, buttons);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +1233,41 @@ void Win32Frontend::select_all_text() {
     if (!ok) error_box(hwnd_.load(), "Screen text is unavailable.");
 }
 
+void Win32Frontend::copy_image() {
+    release_keys();
+    HWND h = hwnd_.load();
+    if (img_w_ <= 0 || img_h_ <= 0 || image_.size() < size_t(img_w_) * size_t(img_h_)) {
+        error_box(h, "There is no screen picture to copy.");
+        return;
+    }
+    // CF_DIB: a BITMAPINFOHEADER, then 32-bit rows bottom-up, as most
+    // programs expect.
+    const size_t row = size_t(img_w_) * 4;
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + row * size_t(img_h_));
+    if (!data) { error_box(h, "Cannot allocate the clipboard image."); return; }
+    auto* dest = static_cast<unsigned char*>(GlobalLock(data));
+    if (!dest) { GlobalFree(data); error_box(h, "Cannot lock the clipboard image."); return; }
+    BITMAPINFOHEADER bh{};
+    bh.biSize = sizeof bh;
+    bh.biWidth = img_w_;
+    bh.biHeight = img_h_;
+    bh.biPlanes = 1;
+    bh.biBitCount = 32;
+    bh.biCompression = BI_RGB;
+    bh.biSizeImage = DWORD(row * size_t(img_h_));
+    std::memcpy(dest, &bh, sizeof bh);
+    for (int y = 0; y < img_h_; ++y)
+        std::memcpy(dest + sizeof bh + row * size_t(img_h_ - 1 - y), image_.data() + size_t(y) * size_t(img_w_), row);
+    GlobalUnlock(data);
+    if (!OpenClipboard(h)) { GlobalFree(data); error_box(h, "Cannot open clipboard."); return; }
+    const bool ok = EmptyClipboard() && SetClipboardData(CF_DIB, data);
+    CloseClipboard();
+    if (!ok) {
+        GlobalFree(data);
+        error_box(h, "Cannot copy the screen picture.");
+    }
+}
+
 void Win32Frontend::copy_screen(bool entire) {
     release_keys();
     const auto snapshot = emu_->with_machine([](Machine& m) { return m.screen_text(); });
@@ -997,12 +1368,13 @@ void Win32Frontend::update_title() {
 
 bool Win32Frontend::connected() const { return app_->host_link().bridging(); }
 
-std::string Win32Frontend::tls_state_text(const TwinaxSessionStatus* s) const {
-    if (cur_.p.tls_mode == ProfileTlsMode::AcceptAll) return "TLS, certificate not verified";
+std::string Win32Frontend::tls_state_text(unsigned i, const TwinaxSessionStatus* s) const {
+    const ProfileTlsMode mode = cur_.p.session(i).tls_mode;
+    if (mode == ProfileTlsMode::AcceptAll) return "TLS, certificate not verified";
     if (!s || !s->connected) return "TLS";
     if (s->address < Profile::kMaxSessions && cur_.overridden[s->address])
         return "TLS, certificate NOT VALID (accepted for this connection)";
-    switch (cur_.p.tls_mode) {
+    switch (mode) {
     case ProfileTlsMode::System: return cur_.accepted_once ? "TLS, certificate accepted once" : "TLS, verified";
     case ProfileTlsMode::AcceptAll: break;
     case ProfileTlsMode::Fingerprint:
@@ -1028,7 +1400,7 @@ SessionIndicator Win32Frontend::session_indicator(unsigned i, const std::vector<
     }
     const bool tls = s ? s->tls : ps.tls;
     // Encrypted but with any certificate accepted: not the plain closed lock.
-    ind.lock = !tls ? kLockOpen : cur_.p.tls_mode == ProfileTlsMode::AcceptAll ? kLockClosedDim : kLockClosed;
+    ind.lock = !tls ? kLockOpen : ps.tls_mode == ProfileTlsMode::AcceptAll ? kLockClosedDim : kLockClosed;
     std::string state;
     if (showing_trust_ && trust_station_ == i) {
         ind.orb = kOrbOrange;
@@ -1050,7 +1422,7 @@ SessionIndicator Win32Frontend::session_indicator(unsigned i, const std::vector<
         state = s->state.empty() ? "connecting" : s->state;
     }
     const std::string peer = s && !s->peer.empty() ? s->peer : format("%s:%u", ps.host.c_str(), ps.port);
-    ind.tip = label + (s && s->printer ? " (printer)" : "") + ": " + peer + "\n" + state + "\n" + (tls ? tls_state_text(s) : "TLS off (plain telnet)");
+    ind.tip = label + (s && s->printer ? " (printer)" : "") + ": " + peer + "\n" + state + "\n" + (tls ? tls_state_text(i, s) : "TLS off (plain telnet)");
     return ind;
 }
 
@@ -1132,12 +1504,20 @@ const Model* Win32Frontend::profile_model(const Profile& p, const std::string& w
     return ensure_model_roms(h, dirs(), *model, what, &model->variant_named(p.variant)) ? model : nullptr;
 }
 
+std::string Win32Frontend::pointing_device() {
+    const std::string d = emu_->with_machine([](Machine& m) { return m.options().pointing_device; });
+    return d == "none" ? std::string() : d;
+}
+
 Win32Frontend::ModelSwitch Win32Frontend::switch_model(const Profile& p) {
     // The same unit: the model and its variant (a profile that names none
     // means the model's first).
+    // A mouse is plugged in or out with the terminal off: that is a
+    // restart too.
     Profile want = p;
     want.normalize();
-    if (want.model == model_name_ && want.variant == app_->variant().id) return ModelSwitch::Same;
+    if (want.model == model_name_ && want.variant == app_->variant().id && want.pointing_device == pointing_device())
+        return ModelSwitch::Same;
     HWND h = hwnd_.load();
     const Model* model = profile_model(p, "This connection");
     if (!model) return ModelSwitch::Failed;
@@ -1146,6 +1526,7 @@ Win32Frontend::ModelSwitch Win32Frontend::switch_model(const Profile& p) {
     TerminalOptions options = emu_->with_machine([](Machine& m) { return m.options(); });
     options.variant = want.variant;
     options.phosphor = want.phosphor;
+    options.pointing_device = want.pointing_device.empty() ? "none" : want.pointing_device;
     // A variant with its own firmware keeps its own (Model::storage_name).
     const std::string stored_as = model->storage_name(model->variant_named(want.variant));
     options.nvram_path = runtime_path(dirs().nvram_file(stored_as));
@@ -1281,13 +1662,19 @@ void Win32Frontend::edit_connection() {
     p.normalize();
     // Another terminal type (model or variant): it needs its ROM images and
     // a restart; refused or not possible, the terminal stays and the other
-    // changes apply. The CRT type of a monochrome unit changes at once.
-    if ((p.model != model_name_ || p.variant != app_->variant().id) &&
-        (!profile_model(p, "This connection") ||
-         message_box(h, string_with(IDS_MODEL_RESET_CONFIRM, p.variant), MB_YESNO | MB_ICONQUESTION) != IDYES)) {
+    // changes apply. The CRT type of a monochrome unit changes at once. A
+    // mouse plugged in or out restarts the terminal too.
+    const bool new_type = p.model != model_name_ || p.variant != app_->variant().id;
+    const bool new_pointer = p.pointing_device != pointing_device();
+    const std::string ask = new_type               ? string_with(IDS_MODEL_RESET_CONFIRM, p.variant)
+                            : p.pointing_device.empty() ? narrow(load_string(IDS_MOUSE_UNPLUG_CONFIRM))
+                                                        : narrow(load_string(IDS_MOUSE_PLUG_CONFIRM));
+    if ((new_type || new_pointer) &&
+        (!profile_model(p, "This connection") || message_box(h, ask, MB_YESNO | MB_ICONQUESTION) != IDYES)) {
         p.model = old.model;
         p.variant = old.variant;
         p.phosphor = old.phosphor;
+        p.pointing_device = old.pointing_device;
         p.normalize();
     }
     Profile same_terminal = old;
@@ -1295,6 +1682,7 @@ void Win32Frontend::edit_connection() {
     same_terminal.variant = p.variant;
     same_terminal.phosphor = p.phosphor;
     same_terminal.crt = p.crt;
+    same_terminal.pointing_device = p.pointing_device;
     // Printer settings only change how the output tray shows printouts.
     bool printer_changed = false;
     for (size_t i = 0; i < std::min(same_terminal.sessions.size(), p.sessions.size()); ++i) {
@@ -1308,6 +1696,7 @@ void Win32Frontend::edit_connection() {
         p.model = old.model;
         p.variant = old.variant;
         p.phosphor = old.phosphor;
+        p.pointing_device = old.pointing_device;
     }
     bool rebuilt = false;
     if (!apply_terminal_settings(p, rebuilt)) p.phosphor = app_->config().terminal.phosphor;
@@ -1369,12 +1758,10 @@ std::string foreign_profile_question(const std::string& path, const Profile& p) 
         const ProfileSession& ps = p.sessions[i];
         if (!ps.used()) continue;
         text += format("Session %u: %s:%u - ", unsigned(i + 1), printable(ps.host).c_str(), unsigned(ps.port));
-        const std::string pin = !ps.cert_sha256.empty()                      ? ps.cert_sha256
-                                : p.tls_mode == ProfileTlsMode::Fingerprint ? p.tls_cert_sha256
-                                                                            : std::string();
         if (!ps.tls) text += "TLS off (plain telnet, not encrypted)";
-        else if (p.tls_mode == ProfileTlsMode::AcceptAll) text += "TLS, certificate NOT VERIFIED";
-        else if (!pin.empty()) text += "TLS, only the certificate with SHA-256 " + printable(pin);
+        else if (ps.tls_mode == ProfileTlsMode::AcceptAll) text += "TLS, certificate NOT VERIFIED";
+        else if (ps.tls_mode == ProfileTlsMode::Fingerprint)
+            text += "TLS, only the certificate with SHA-256 " + printable(ps.cert_sha256);
         else text += "TLS, verified";
         text += "\n";
     }
@@ -1521,15 +1908,16 @@ void Win32Frontend::handle_trust_requests() {
 void Win32Frontend::edit_keymap() {
     HWND h = hwnd_.load();
     release_keys();
-    KeymapFile file = pcomm_keymap_file();
+    KeymapFile file;   // base "pcomm", no changes: the default
     std::string text, error;
     std::error_code ec;
     if (std::filesystem::exists(std::filesystem::u8path(dirs().keymap_file()), ec)) {
         if (!read_text_file(dirs().keymap_file(), text, error) ||
             !parse_keymap_file(text, dirs().keymap_file(), file, error)) {
             error_box(h, error + "\n\nThe keymap editor starts from the default (PCOMM) keymap.");
-            file = pcomm_keymap_file();
+            file = KeymapFile();
         }
+        simplify_keymap_file(file);   // a full copy, as saved before layouts
     }
     if (!keymap_dialog(h, file)) return;
     if (!write_text_file(dirs().keymap_file(),
@@ -1555,6 +1943,7 @@ void Win32Frontend::edit_settings() {
     settings() = s;
     dirty_ = true;   // the burn-in setting may have changed
     schedule_render();
+    if (app_) app_->set_sound(settings().sound);
     std::string error;
     if (!save_settings(dirs().settings_file(), settings(), error)) error_box(h, error);
 }
@@ -1620,6 +2009,7 @@ void Win32Frontend::command(int id) {
     case ID_FILE_EXIT: PostMessageW(h, WM_CLOSE, 0, 0); break;
     case ID_EDIT_COPY: copy_screen(false); break;
     case ID_EDIT_COPY_SCREEN: copy_screen(true); break;
+    case ID_EDIT_COPY_IMAGE: copy_image(); break;
     case ID_EDIT_SELECT_ALL: select_all_text(); break;
     case ID_EDIT_PASTE: paste_clipboard(); break;
     case ID_EDIT_PASTE_FIELDS: paste_clipboard(PasteMode::Field); break;
@@ -1696,13 +2086,37 @@ LRESULT Win32Frontend::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         GetClientRect(hwnd, &c);
         const int saved = SaveDC(dc);
         ExcludeClipRect(dc, d.left, d.top, d.right, d.bottom);
-        FillRect(dc, &c, GetSysColorBrush(COLOR_BTNFACE));
+        if (dark_) fill(dc, c, kDarkBar);
+        else FillRect(dc, &c, GetSysColorBrush(COLOR_BTNFACE));
         RestoreDC(dc, saved);
         return 1;
     }
     case WM_PAINT:
         paint();
         return 0;
+    case WM_UAHDRAWMENU:
+        if (!dark_) break;
+        paint_dark_menu_bar(hwnd, *reinterpret_cast<const UahMenu*>(lp));
+        return TRUE;
+    case WM_UAHDRAWMENUITEM:
+        if (!dark_) break;
+        paint_dark_menu_item(hwnd, *reinterpret_cast<const UahDrawMenuItem*>(lp));
+        return TRUE;
+    case WM_NCPAINT:
+    case WM_NCACTIVATE: {
+        if (!dark_) break;
+        const LRESULT r = DefWindowProcW(hwnd, msg, wp, lp);
+        paint_dark_menu_line(hwnd);
+        return r;
+    }
+    case WM_SETTINGCHANGE:
+        // Settings > Personalization > Colors: the app mode, light or dark.
+        if (toolbar_ && lp && lstrcmpW(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet") == 0) apply_theme(false);
+        break;
+    case WM_THEMECHANGED:
+    case WM_SYSCOLORCHANGE:   // high contrast on or off, among others
+        if (toolbar_) apply_theme(false);
+        break;
     case WM_DPICHANGED: {
         dpi_ = HIWORD(wp);
         const RECT* r = reinterpret_cast<const RECT*>(lp);
@@ -1769,6 +2183,10 @@ LRESULT Win32Frontend::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd);
+        if (terminal_mouse() && !(wp & MK_SHIFT)) {
+            mouse_button(1u, true, lp);
+            return 0;
+        }
         release_keys();
         const auto snapshot = emu_->with_machine([](Machine& m) { return m.screen_text(); });
         if (selection_.begin(snapshot, selection_area(), short(LOWORD(lp)), short(HIWORD(lp))))
@@ -1782,7 +2200,9 @@ LRESULT Win32Frontend::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             selection_.drag(selection_area(), short(LOWORD(lp)), short(HIWORD(lp)));
             RECT d = display_rect();
             InvalidateRect(hwnd, &d, FALSE);
+            return 0;
         }
+        mouse_move(lp);
         return 0;
     case WM_LBUTTONUP:
         if (selection_.dragging()) {
@@ -1790,11 +2210,39 @@ LRESULT Win32Frontend::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             selection_.finish();
             RECT d = display_rect();
             InvalidateRect(hwnd, &d, FALSE);
+            if (GetCapture() == hwnd && !mouse_buttons_) ReleaseCapture();
+            return 0;
         }
-        if (GetCapture() == hwnd) ReleaseCapture();
+        mouse_button(1u, false, lp);
+        return 0;
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP: {
+        const bool down = msg == WM_RBUTTONDOWN;
+        if (down ? terminal_mouse() && !(wp & MK_SHIFT) : (mouse_buttons_ & 2u) != 0) {
+            mouse_button(2u, down, lp);
+            return 0;
+        }
+        break;   // DefWindowProc: WM_CONTEXTMENU on the release
+    }
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+        if (msg == WM_MBUTTONDOWN && !terminal_mouse()) return 0;
+        mouse_button(4u, msg == WM_MBUTTONDOWN, lp);
+        return 0;
+    case WM_MOUSELEAVE:
+        tracking_leave_ = false;
+        mouse_left();
         return 0;
     case WM_CAPTURECHANGED:
         selection_.finish();
+        // Capture taken away with buttons still down (a dialog, Alt+Tab):
+        // the terminal must not keep them pressed.
+        if (mouse_buttons_ && reinterpret_cast<HWND>(lp) != hwnd_.load()) {
+            mouse_buttons_ = 0;
+            emu_->with_machine([&](Machine& m) {
+                if (PointerSink* p = m.pointer()) p->pointer_event(0, 0, 0);
+            });
+        }
         return 0;
     case WM_CONTEXTMENU: {
         // Only the terminal display, not its toolbar or status bar.
@@ -1813,6 +2261,7 @@ LRESULT Win32Frontend::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppendMenuW(popup, MF_STRING, ID_EDIT_PASTE_FIELDS, L"Paste Fields");
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup, MF_STRING, ID_EDIT_COPY_SCREEN, L"Copy &Screen");
+        AppendMenuW(popup, MF_STRING, ID_EDIT_COPY_IMAGE, L"Copy Screen as &Image");
         AppendMenuW(popup, MF_STRING, ID_EDIT_SELECT_ALL, L"Select &All\tCtrl+Shift+A");
         const UINT chosen = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                                            at.x, at.y, 0, hwnd, nullptr);
@@ -1849,6 +2298,28 @@ LRESULT Win32Frontend::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_NOTIFY: {
         NMHDR* n = reinterpret_cast<NMHDR*>(lp);
+        if (n->hwndFrom == toolbar_ && n->code == NM_CUSTOMDRAW) {
+            // Dark: the bar's background, the buttons' hot and pressed
+            // fills and their text in the bar's colours; the theme would
+            // draw them light. The toolbar erases itself (this window
+            // clips its children, so its own WM_ERASEBKGND never reaches
+            // under the bar): the fill is made here, before the items.
+            if (!dark_) return CDRF_DODEFAULT;
+            NMTBCUSTOMDRAW* cd = reinterpret_cast<NMTBCUSTOMDRAW*>(lp);
+            if (cd->nmcd.dwDrawStage == CDDS_PREERASE || cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                RECT tr;
+                GetClientRect(toolbar_, &tr);
+                fill(cd->nmcd.hdc, tr, kDarkBar);
+                return cd->nmcd.dwDrawStage == CDDS_PREERASE ? CDRF_SKIPDEFAULT : CDRF_NOTIFYITEMDRAW;
+            }
+            if (cd->nmcd.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+            const UINT state = cd->nmcd.uItemState;
+            if (state & (CDIS_SELECTED | CDIS_CHECKED)) fill(cd->nmcd.hdc, cd->nmcd.rc, kDarkPressed);
+            else if (state & CDIS_HOT) fill(cd->nmcd.hdc, cd->nmcd.rc, kDarkHot);
+            cd->clrText = (state & CDIS_DISABLED) ? kDarkTextDisabled : kDarkText;
+            cd->clrTextHighlight = cd->clrText;
+            return TBCDRF_USECDCOLORS | TBCDRF_NOBACKGROUND | TBCDRF_NOEDGES;
+        }
         if (n->hwndFrom == status_ && (n->code == NM_CLICK || n->code == NM_DBLCLK)) {
             // A click on "3 new printouts" opens the output tray.
             const NMMOUSE* m = reinterpret_cast<const NMMOUSE*>(lp);
@@ -1873,7 +2344,7 @@ LRESULT Win32Frontend::handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DRAWITEM: {
         const DRAWITEMSTRUCT* di = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
         if (di->hwndItem == status_) {
-            draw_status_icons(*di);
+            if (di->itemID == 2) draw_status_icons(di->hDC);
             return TRUE;
         }
         break;
@@ -2174,6 +2645,7 @@ bool win32_prepare(Win32Launch& launch) {
                    "--log-file",
                    runtime_path(launch.dirs->root() + "\\em34xxw.log")};
     if (!start.crt) launch.args.push_back("--no-crt");
+    if (!launch.settings.sound) launch.args.push_back("--no-sound");
     if (start.model == model->info().name && !start.phosphor.empty() && variant.phosphor(start.phosphor)) {
         launch.args.push_back("--phosphor");
         launch.args.push_back(start.phosphor);

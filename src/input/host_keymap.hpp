@@ -9,10 +9,11 @@
 // or released around it) a host key combination presses. Keys without a rule
 // fall back to the key at the same physical position (Set3Keyboard's table).
 //
-// Two built-in maps exist: "positional" (physical position only, plus
-// Shift+F1..F12 -> F13..F24 on the 122-key keyboard) and "pcomm" (the
-// assignments of IBM Personal Communications' 5250 default keyboard, expressed
-// in terminal key positions). TOML files extend either. See docs/keyboard.md.
+// Built-in maps ("templates", keymap_templates()) include "positional"
+// (physical position only, plus Shift+F1..F12 -> F13..F24 on the 122-key
+// keyboard) and "pcomm" (the assignments of IBM Personal Communications'
+// 5250 default keyboard, expressed in terminal key positions). TOML files
+// extend any of them. See docs/keyboard.md.
 #pragma once
 
 #include "input/keyboard_ids.hpp"
@@ -97,17 +98,37 @@ enum HostMod : uint8_t {
 };
 uint8_t host_modifier_bit(uint32_t hid);   // 0 if not a Shift/Ctrl/Alt key
 
-// Built-in keymaps: "positional", "pcomm", "mac" (PCOMM for Mac keyboards:
-// Return is Enter, keypad Enter / fn+Return is Field Exit) and "tn5250"
-// (the tn5250 emulator's bindings: Return is Enter, functions on Ctrl and
-// Alt chords). shift_fkeys adds the 122-key Shift+F1..F12 -> F13..F24 rules
-// (every map). False if the name is unknown.
+// A built-in keymap. The one list of them: --keymap, `base = ` in keymap
+// files and the front ends' layout choices all take these ids.
+struct KeymapTemplate {
+    const char* id;          // "pcomm", "unicomp", ... (what --keymap and base take)
+    const char* name;        // for a list: "IBM Personal Communications"
+    const char* label;       // short, in sentences: "PCOMM"
+    const char* summary;     // one line: what the main keys do
+    const char* source;      // where the assignments come from (documented/ours)
+    const char* file;        // the map written out, relative to the source tree, or ""
+    const char* map_3270;    // the coax 3270 terminals' counterpart, or "" (as given)
+    bool listed;             // offered to users (false: "none", the 3270 maps)
+};
+// Every built-in keymap, listed ones first in display order: "pcomm" (the
+// default), "mac" (PCOMM for Mac keyboards: Return is Enter, keypad Enter /
+// fn+Return is Field Exit), "unicomp" (PCOMM plus the Unicomp PC/5250
+// keyboard's keys), "tn5250" (the tn5250 emulator's bindings: Return is
+// Enter, functions on Ctrl and Alt chords), "positional"; then "none",
+// "pcomm3270" and "mac3270".
+const std::vector<KeymapTemplate>& keymap_templates();
+// A built-in keymap by id (case, '-', '_' and spaces ignored), or null.
+const KeymapTemplate* find_keymap_template(const std::string& name);
+
+// Builds a built-in keymap. shift_fkeys adds the 122-key Shift+F1..F12 ->
+// F13..F24 rules (every map but "none"). False if the name is unknown.
 bool builtin_keymap(const std::string& name, bool shift_fkeys, Keymap& out);
-// The coax 3270 terminals' counterpart of a keymap spec: the built-in 5250
-// maps become "pcomm3270" ("pcomm", "tn5250") or "mac3270" ("mac"), maps in
-// the 3270 legends of the 122-key keyboard (IBM PCOMM/3270's defaults:
-// Esc Attn, Pause Clear, Alt+Insert PA1, Alt+Home PA2, Shift+Page Up PA3,
-// End Erase EOF, Return New Line, Right Ctrl Enter). Other specs as given.
+// The coax 3270 terminals' counterpart of a keymap spec (its template's
+// map_3270): the built-in 5250 maps become "pcomm3270" or "mac3270" ("mac"),
+// maps in the 3270 legends of the 122-key keyboard (IBM PCOMM/3270's
+// defaults: Esc Attn, Pause Clear, Alt+Insert PA1, Alt+Home PA2, Shift+Page
+// Up PA3, End Erase EOF, Return New Line, Right Ctrl Enter). Other specs as
+// given.
 std::string keymap_for_3270(const std::string& spec);
 
 // `spec` is a built-in name or a TOML file (see docs/keyboard.md).
@@ -148,7 +169,7 @@ struct KeymapEntry {
 };
 
 struct KeymapFile {
-    std::string base = "pcomm";   // "pcomm", "mac", "tn5250", "positional" or "none"
+    std::string base = "pcomm";   // a built-in keymap id (keymap_templates())
     std::vector<KeymapEntry> entries;
 };
 
@@ -158,16 +179,26 @@ bool parse_keymap_file(const std::string& text, const std::string& origin, Keyma
 std::string keymap_file_to_toml(const KeymapFile& file, const std::string& comment = std::string());
 // Check one entry; false with a message naming the bad field.
 bool check_keymap_entry(const KeymapEntry& e, std::string& error);
-// The built-in "pcomm" map as a file: base "positional" plus the PCOMM
-// rules as entries (keymaps/pcomm-like.toml). Building it equals
-// builtin_keymap("pcomm").
-KeymapFile pcomm_keymap_file();
-// The built-in "mac" map as a file, likewise (the macOS front end's default).
-KeymapFile mac_keymap_file();
-// The built-in "tn5250" map as a file, likewise (keymaps/tn5250.toml).
-KeymapFile tn5250_keymap_file();
-// One sentence for a keymap editor: what the keys a file does not list do,
-// given its base.
+// A built-in keymap as a file: base "positional" plus its rules as entries
+// ("positional" and "none": that base and no entries). Building it equals
+// builtin_keymap(name). False if the name is unknown.
+bool keymap_template_file(const std::string& name, KeymapFile& out);
+// The layouts a keymap editor offers: the listed built-in keymaps in order,
+// plus the one named `current` if it is unlisted ("none", a 3270 map), so
+// that a file using it keeps it.
+std::vector<const KeymapTemplate*> keymap_layout_choices(const std::string& current);
+// A file that spells out a built-in keymap in full (base "positional" and
+// that keymap's rules, as keymap editors saved it before layouts, perhaps
+// with rules edited, added, moved or removed) becomes that keymap as its
+// base plus the file's own changes: its rules that are not the keymap's, in
+// order, and for rules it removed, rules that give those keys back to the
+// key at the same position. Taken only where the result does what the file
+// does for every key and modifier state, on both keyboard types; of those,
+// the one with the fewest rules, and only if fewer than the file has. False,
+// and the file unchanged, otherwise.
+bool simplify_keymap_file(KeymapFile& file);
+// For a keymap editor, under its layout choice: what the base does, and
+// that the file's own rules take precedence.
 std::string keymap_base_text(const std::string& base);
 // A host key's name as keymap files write it ("Escape", "F1", "a",
 // "KP_Enter"); "0xNN" for keys without a name.

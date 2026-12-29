@@ -1,5 +1,10 @@
 # Clipboard navigation and QCMD command queue — development plan
 
+These notes record the fork's development and live validation. The
+[Qt frontend guide](frontend-qt.md#experimental-qcmd-command-queue)
+describes the reconciled workflow. Upstream PR #28 supplied the
+multiline and field paste described in the first milestone.
+
 The native clipboard support was merged upstream as PR #13. Keep changes small and reviewable, retain the original terminal ROM and set-3 keyboard path, and do not require AS/400-side software.
 
 ## Milestone 1: multiline clipboard navigation

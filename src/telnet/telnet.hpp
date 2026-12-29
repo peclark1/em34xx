@@ -20,8 +20,14 @@
 // NEW-ENVIRON: we send only what the configuration provides (DEVNAME when
 // configured, KBDTYPE/CODEPAGE/CHARSET, and explicit extras). We never send
 // USER or a password. An IBMRSEED<seed> request (RFC 4777 section 5) is
-// recorded but not answered with IBMSUBSPW: password substitution needs DES
-// or SHA-1 and a password, and auto sign-on is not implemented.
+// recorded but not answered with IBMSUBSPW: auto sign-on is left out on
+// purpose [design: a project decision, docs/tn5250.md].
+//
+// Device name collision (RFC 2877 section 6): a server that cannot use the
+// DEVNAME asks for it again, alone. We do not invent another name [design:
+// the configured name is the station's identity on the host]; we repeat it,
+// which by that section makes the server disconnect, and
+// device_name_refused() lets the session say why.
 #pragma once
 
 #include <cstdint>
@@ -97,6 +103,10 @@ public:
     const std::string& error() const { return error_; }
     // Server seed from an IBMRSEED request, empty if none was seen.
     const std::vector<uint8_t>& server_seed() const { return server_seed_; }
+    // The server asked for DEVNAME alone after we had sent it: the device is
+    // in use or not acceptable (RFC 2877 section 6). We have one name, send
+    // it again, and the server then closes the connection.
+    bool device_name_refused() const { return devname_refused_; }
 
     // Human-readable negotiation log ("recv DO TERMINAL-TYPE", ...).
     const std::vector<std::string>& log() const { return log_; }
@@ -122,6 +132,8 @@ private:
     bool local_[256] = {};
     bool remote_[256] = {};
     bool ttype_sent_ = false;
+    bool devname_sent_ = false;
+    bool devname_refused_ = false;
     bool functions_agreed_ = false;
     bool name_requested_ = false;
     std::string e_device_type_, e_lu_;

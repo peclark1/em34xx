@@ -7,7 +7,7 @@
 //
 //   em34xx_qt_gui_test SCENARIO ROM_DIR [SHOT_DIR]
 //
-// Scenarios: first-start, profiles, foreign, trust, placement, burn-in,
+// Scenarios: first-start, profiles, keymap, foreign, trust, placement, burn-in,
 // output-tray (trust needs
 // the openssl command; without it the test is skipped, exit code 77). ROM_DIR holds the ROM
 // images (roms/, never committed); the test makes its own user folder
@@ -15,6 +15,7 @@
 // PNG of every screen a step names. See docs/frontend-qt.md, "Testing".
 #include "app/application.hpp"
 #include "frontend/qt/qt_frontend.hpp"
+#include "input/host_keymap.hpp"
 #include "tray/output_tray.hpp"
 
 #include <QAbstractButton>
@@ -30,6 +31,7 @@
 #include <QMainWindow>
 #include <QMenu>
 #include <QMenuBar>
+#include <QPalette>
 #include <QKeyEvent>
 #include <QMessageBox>
 #include <QPlainTextEdit>
@@ -152,6 +154,57 @@ bool toolbar(const std::string& text) {
         }
     fail("no toolbar command " + text);
     return false;
+}
+
+// Whether the toolbar's Save glyph and the first session's lock in the status
+// bar (open: no TLS) are the light or the dark drawings (qt_util.cpp glyph()).
+QPalette g_light_palette;
+
+QImage argb(const QPixmap& p) { return p.toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied); }
+
+// The light or dark drawings of a glyph, as a plain icon of the PNGs.
+QIcon glyph_pngs(const std::string& name, bool dark) {
+    QIcon icon;
+    for (int n : {16, 24, 32, 48})
+        icon.addFile(QStringLiteral(":/glyphs/%1%2-%3.png")
+                         .arg(QString::fromStdString(name), dark ? QStringLiteral("-dark") : QString())
+                         .arg(n),
+                     QSize(n, n));
+    return icon;
+}
+
+bool glyphs_are(bool dark) {
+    QMainWindow* w = main_window();
+    QToolBar* bar = w ? w->findChild<QToolBar*>() : nullptr;
+    if (!bar) return false;
+    // The toolbar glyph at each ratio its drawings are made for: the PNG
+    // of that many device pixels, unscaled, whatever the screens' ratio
+    // (run under QT_SCALE_FACTOR=2 as well as at 1).
+    bool tool_ok = false;
+    for (QAction* a : bar->actions())
+        if (plain(a->text()) == QStringLiteral("Save")) {
+            tool_ok = true;
+            for (qreal scale : {1.0, 1.5, 2.0, 3.0}) {
+                const int px = qRound(16 * scale);
+                const QPixmap pm = a->icon().pixmap(QSize(16, 16), scale);
+                const QImage want(QStringLiteral(":/glyphs/save%1-%2.png")
+                                      .arg(dark ? QStringLiteral("-dark") : QString())
+                                      .arg(px));
+                if (pm.size() != QSize(px, px) || pm.devicePixelRatio() != scale ||
+                    argb(pm) != want.convertToFormat(QImage::Format_ARGB32_Premultiplied))
+                    tool_ok = false;
+            }
+        }
+    // The status glyphs are pixmaps at the text height, 16 to 32 px; the
+    // lock is the second of a session's two.
+    std::vector<QLabel*> icons;
+    for (QLabel* l : w->statusBar()->findChildren<QLabel*>())
+        if (!l->pixmap().isNull()) icons.push_back(l);
+    if (icons.size() < 2) return false;
+    const QPixmap shown = icons[1]->pixmap();
+    const QSize size = shown.deviceIndependentSize().toSize();
+    const bool lock_ok = argb(shown) == argb(glyph_pngs("lock-open", dark).pixmap(size, shown.devicePixelRatio()));
+    return tool_ok && lock_ok;
 }
 
 // The status bar's session indicators: the tooltips of the visible orbs.
@@ -386,7 +439,7 @@ std::string status_text() {
     QMainWindow* w = main_window();
     if (!w) return {};
     for (QLabel* l : w->statusBar()->findChildren<QLabel*>())
-        if (l->text().startsWith(QStringLiteral("Profile:")) || l->text() == QStringLiteral("no profile"))
+        if (l->text().startsWith(QStringLiteral("Profile:")) || l->text() == QStringLiteral("No profile"))
             return l->text().toStdString();
     return {};
 }
@@ -420,8 +473,8 @@ int main(int argc, char** argv) {
     std::function<void()> after;   // checks once the program has ended
 
     if (scenario == "first-start") {
-        // No ROM images: the ROM manager opens before any window and says one
-        // model's images are needed; closing it with none ends the program.
+        // No ROM images: the ROM manager opens before any window and says
+        // none were found; closing it with none ends the program.
         want_exit = 1;
         steps = {
             {"ROM dialog at first start",
@@ -430,8 +483,8 @@ int main(int argc, char** argv) {
                  if (!d) return false;
                  bool says = false;
                  for (QLabel* l : d->findChildren<QLabel*>())
-                     says = says || l->text().contains(QStringLiteral("No ROM images found. Import them to continue."));
-                 if (!says) fail("the first-start ROM dialog does not ask to import ROM images");
+                     says = says || l->text().contains(QStringLiteral("No ROM images found"));
+                 if (!says) fail("the first-start ROM dialog does not say that no ROM images were found");
                  shot(d, "first-start-roms");
                  return click(d, "Close");
              }},
@@ -480,6 +533,62 @@ int main(int argc, char** argv) {
                  e[1]->setText(QStringLiteral("9"));   // discard: nothing listens, the session retries
                  // Use TLS on session 1 swaps 23 and 992 only; 9 stays.
                  shot(d, "profile-editor");
+                 // TLS Settings follows Use TLS, session by session, host or not.
+                 QCheckBox* tls = nullptr;
+                 QPushButton* tls_settings = nullptr;
+                 for (QCheckBox* b : d->findChildren<QCheckBox*>())
+                     if (b->text().contains(QStringLiteral("TLS"))) tls = b;
+                 for (QPushButton* b : d->findChildren<QPushButton*>())
+                     if (b->text().contains(QStringLiteral("TLS "))) tls_settings = b;
+                 if (!tls || !tls_settings) {
+                     fail("the profile editor has no TLS controls");
+                     return true;
+                 }
+                 if (tls_settings->isEnabled()) fail("TLS Settings is enabled without TLS");
+                 e[0]->clear();
+                 tls->setChecked(true);
+                 if (!tls_settings->isEnabled()) fail("Use TLS does not enable TLS Settings");
+                 e[0]->setText(QStringLiteral("127.0.0.1"));
+                 tabs->setCurrentIndex(1);
+                 if (tls_settings->isEnabled()) fail("session 1's TLS enables session 2's TLS Settings");
+                 tabs->setCurrentIndex(0);
+                 if (!tls_settings->isEnabled()) fail("session 1 lost its TLS Settings");
+                 tls->setChecked(false);
+                 // TWX1 carries the whole cable: one host and port, no tabs.
+                 QComboBox* protocol = nullptr;
+                 for (QComboBox* c : d->findChildren<QComboBox*>())
+                     if (c->findText(QStringLiteral("TWX1")) >= 0) protocol = c;
+                 if (!protocol || protocol->currentText() != QStringLiteral("TN5250")) {
+                     fail("the 3477 does not start on TN5250 with TWX1 on offer");
+                     return true;
+                 }
+                 QPushButton* printer = nullptr;
+                 for (QPushButton* b : d->findChildren<QPushButton*>())
+                     if (b->text().contains(QStringLiteral("rinter Settings"))) printer = b;
+                 e[1]->setText(QStringLiteral("23"));
+                 tabs->setCurrentIndex(1);
+                 protocol->setCurrentText(QStringLiteral("TWX1"));
+                 if (tabs->isVisible()) fail("TWX1 shows session tabs");
+                 if (e[0]->text() != QStringLiteral("127.0.0.1") || e[1]->text() != QStringLiteral("5251"))
+                     fail("TWX1 shows " + e[0]->text().toStdString() + ":" + e[1]->text().toStdString());
+                 if (e[2]->isVisible()) fail("TWX1 shows a device name");
+                 if (!printer || !printer->isEnabled()) fail("TWX1 has no printer settings");
+                 if (tls_settings->isVisible()) fail("TWX1 shows TLS Settings");
+                 return true;
+             }},
+            {"TWX1 in the profile editor",
+             [] {
+                 QWidget* d = window_titled("New Profile: Local test");
+                 if (!d) return false;
+                 shot(d, "profile-editor-twx1");   // a step later: laid out without the tabs
+                 const QList<QLineEdit*> e = d->findChildren<QLineEdit*>();
+                 auto* tabs = d->findChild<QTabBar*>();
+                 for (QComboBox* c : d->findChildren<QComboBox*>())
+                     if (c->findText(QStringLiteral("TWX1")) >= 0) c->setCurrentText(QStringLiteral("TN5250"));
+                 if (!tabs->isVisible() || tabs->count() != 2 || tabs->currentIndex() != 0)
+                     fail("TN5250 does not bring the session tabs back");
+                 if (e[1]->text() != QStringLiteral("23")) fail("TN5250's port is " + e[1]->text().toStdString());
+                 e[1]->setText(QStringLiteral("9"));
                  return click(d, "Save");
              }},
             {"profile listed, edit TLS settings",
@@ -523,6 +632,27 @@ int main(int argc, char** argv) {
                  if (status_text() != "Profile: Local test") fail("status bar: " + status_text());
                  return true;
              }},
+            {"light glyphs", [] { return glyphs_are(false); }},
+            {"dark palette",
+             [] {
+                 g_light_palette = QApplication::palette();
+                 QPalette dark(QColor(53, 53, 53));   // Window, and the rest derived from it
+                 dark.setColor(QPalette::WindowText, Qt::white);
+                 QApplication::setPalette(dark);
+                 return true;
+             }},
+            {"dark glyphs",
+             [] {
+                 if (!glyphs_are(true)) fail("the dark palette did not bring the dark glyphs");
+                 shot(main_window(), "main-dark");
+                 QApplication::setPalette(g_light_palette);
+                 return true;
+             }},
+            {"light glyphs again",
+             [] {
+                 if (!glyphs_are(false)) fail("the light palette did not bring the light glyphs back");
+                 return true;
+             }},
             {"POST runs", wait_ms(4000)},
             {"main window shot",
              [] {
@@ -539,6 +669,12 @@ int main(int argc, char** argv) {
                      fail("no session 2 tab");
                      return true;
                  }
+                 // The 3477 has no pointing-device port: no mouse to plug in.
+                 QCheckBox* mouse = nullptr;
+                 for (QCheckBox* b : d->findChildren<QCheckBox*>())
+                     if (b->text().contains(QStringLiteral("mouse support"))) mouse = b;
+                 if (!mouse) fail("no mouse box");
+                 else if (mouse->isEnabled() || mouse->isChecked()) fail("the 3477 offers a mouse");
                  tabs->setCurrentIndex(1);
                  e[0]->setText(QStringLiteral("127.0.0.2"));   // session 2 host
                  tabs->setCurrentIndex(0);                       // stored on leaving the tab
@@ -548,7 +684,8 @@ int main(int argc, char** argv) {
             {"modified: asterisk",
              [] {
                  if (QApplication::activeModalWidget()) return false;
-                 if (status_text() != "Profile: Local test*") fail("not marked modified: " + status_text());
+                 // Shown once the sessions have reconnected, which may take a moment.
+                 if (status_text() != "Profile: Local test*") return false;
                  return trigger("File", "Save");
              }},
             {"saved",
@@ -561,15 +698,28 @@ int main(int argc, char** argv) {
                  QWidget* d = window_titled("Settings");
                  if (!d) return false;
                  shot(d, "settings");
-                 return click(d, "Cancel");
+                 // The sound is on by default; turn it off.
+                 QCheckBox* sound = nullptr;
+                 for (QCheckBox* c : d->findChildren<QCheckBox*>())
+                     if (c->text().contains(QStringLiteral("sound"))) sound = c;
+                 if (!sound) fail("Settings has no sound check box");
+                 else if (!sound->isChecked()) fail("the sound is not on by default");
+                 else sound->setChecked(false);
+                 return click(d, "OK");
              }},
             {"keymap", [] { return trigger("Edit", "Keymap..."); }},
             {"keymap dialog",
              [] {
                  QWidget* d = window_titled("Keymap");
                  if (!d) return false;
+                 // A new keymap is the default layout with no changes of its own.
+                 auto* layout = d->findChild<QComboBox*>();
+                 if (!layout || layout->count() < 5) fail("the layout choice lists too few keymaps");
+                 else if (layout->currentText() != QStringLiteral("IBM Personal Communications"))
+                     fail("the layout is not PCOMM: " + layout->currentText().toStdString());
                  auto* list = d->findChild<QTreeWidget*>();
-                 if (!list || list->topLevelItemCount() < 10) fail("the keymap lists too few entries");
+                 if (!list) fail("no list of changes");
+                 else if (list->topLevelItemCount() != 0) fail("a new keymap lists changes of its own");
                  shot(d, "keymap");
                  return click(d, "Add...");
              }},
@@ -680,8 +830,152 @@ int main(int argc, char** argv) {
                 fail("the desktop entry does not open profiles with this executable:\n" + desktop);
             if (!fs::exists(user / "xdg-data" / "mime" / "packages" / "em34xx.xml")) fail("no file type written");
             if (!fs::exists(user / "keymap.toml")) fail("no keymap.toml written");
+            else if (read_file(user / "keymap.toml").find("base = \"pcomm\"") == std::string::npos)
+                fail("keymap.toml is not based on pcomm:\n" + read_file(user / "keymap.toml"));
             if (read_file(user / "settings.toml").find("[window]") == std::string::npos)
                 fail("settings.toml has no window placement");
+            if (read_file(user / "settings.toml").find("enabled = false") == std::string::npos)
+                fail("settings.toml does not keep the sound switched off");
+        };
+    } else if (scenario == "keymap") {
+        // The keymap editor's Layout choice: keymaps saved in full by the
+        // editors before layouts (base "positional" plus every rule of a
+        // built-in map) open as that layout plus the rules they changed; a
+        // change of layout keeps the user's changes; Restore Defaults leaves
+        // PCOMM with none; OK writes base plus changes, Cancel writes nothing.
+        copy_roms(roms, user / "roms", rom3477);
+        const fs::path keymap = user / "keymap.toml";
+        const auto write_keymap = [keymap](const em34xx::KeymapFile& f) {
+            std::ofstream(keymap, std::ios::trunc) << em34xx::keymap_file_to_toml(f, "written in full, as before layouts");
+        };
+        em34xx::KeymapFile copy;   // an unchanged PCOMM copy
+        if (!em34xx::keymap_template_file("pcomm", copy) || copy.base != "positional" || copy.entries.size() < 8) {
+            std::fprintf(stderr, "the pcomm template does not give a full copy\n");
+            return 1;
+        }
+        write_keymap(copy);
+        em34xx::KeymapFile edited = copy;   // one rule edited, one removed, one added
+        edited.entries[1].to = "attn";
+        edited.entries.erase(edited.entries.begin() + 5);
+        em34xx::KeymapEntry mine;
+        mine.host = "F1";
+        mine.mods = "ctrl";
+        mine.to = "help";
+        edited.entries.push_back(mine);
+
+        // The open editor shows layout `id` and `changes` rules of its own.
+        const auto editor_shows = [](QWidget* d, const char* id, int changes, const std::string& what) {
+            const em34xx::KeymapTemplate* t = em34xx::find_keymap_template(id);
+            auto* layout = d->findChild<QComboBox*>();
+            auto* list = d->findChild<QTreeWidget*>();
+            if (!layout || !list || !t) {
+                fail(what + ": no layout choice or list");
+                return;
+            }
+            if (layout->currentText() != QString::fromUtf8(t->name))
+                fail(what + ": layout " + layout->currentText().toStdString() + ", expected " + t->name);
+            if (list->topLevelItemCount() != changes)
+                fail(what + ": " + std::to_string(list->topLevelItemCount()) + " changes listed, expected " +
+                     std::to_string(changes));
+            bool described = false;
+            for (QLabel* l : d->findChildren<QLabel*>())
+                described = described || l->text() == QString::fromStdString(em34xx::keymap_base_text(id));
+            if (!described) fail(what + ": the text under the layout does not describe " + id);
+        };
+        steps = {
+            {"profile manager",
+             [] {
+                 QWidget* d = window_titled("Connect to Profile");
+                 return d && click(d, "Close");
+             }},
+            {"open an unchanged old copy", [] { return trigger("Edit", "Keymap..."); }},
+            {"unchanged copy is PCOMM with no changes",
+             [editor_shows] {
+                 QWidget* d = window_titled("Keymap");
+                 if (!d) return false;
+                 editor_shows(d, "pcomm", 0, "unchanged copy");
+                 shot(d, "keymap-old-copy");
+                 return click(d, "Cancel");
+             }},
+            {"Cancel leaves the file; open an edited old copy",
+             [keymap, write_keymap, edited] {
+                 if (QApplication::activeModalWidget()) return false;
+                 if (read_file(keymap).find("base = \"positional\"") == std::string::npos)
+                     fail("Cancel rewrote keymap.toml");
+                 write_keymap(edited);
+                 return trigger("Edit", "Keymap...");
+             }},
+            {"edited copy is PCOMM with three changes",
+             [editor_shows] {
+                 QWidget* d = window_titled("Keymap");
+                 if (!d) return false;
+                 editor_shows(d, "pcomm", 3, "edited copy");
+                 auto* list = d->findChild<QTreeWidget*>();
+                 bool removed = false, added = false;
+                 for (int i = 0; list && i < list->topLevelItemCount(); ++i) {
+                     removed = removed || list->topLevelItem(i)->text(2) == QStringLiteral("positional");
+                     added = added || (list->topLevelItem(i)->text(0) == QStringLiteral("F1") &&
+                                       list->topLevelItem(i)->text(2) == QStringLiteral("help"));
+                 }
+                 if (!removed) fail("the removed rule is not listed as positional");
+                 if (!added) fail("the added Ctrl+F1 rule is not listed");
+                 shot(d, "keymap-old-edited");
+                 // Choose Unicomp: the changes stay.
+                 auto* layout = d->findChild<QComboBox*>();
+                 const int i = layout->findText(QString::fromUtf8(em34xx::find_keymap_template("unicomp")->name));
+                 if (i < 0) {
+                     fail("no Unicomp layout offered");
+                     return click(d, "Cancel");
+                 }
+                 layout->setCurrentIndex(i);
+                 editor_shows(d, "unicomp", 3, "after choosing Unicomp");
+                 shot(d, "keymap-unicomp");
+                 return click(d, "OK");
+             }},
+            {"OK writes Unicomp plus the changes; reopen",
+             [keymap] {
+                 if (QApplication::activeModalWidget()) return false;
+                 const std::string text = read_file(keymap);
+                 if (text.find("base = \"unicomp\"") == std::string::npos) fail("keymap.toml is not Unicomp:\n" + text);
+                 size_t maps = 0;
+                 for (size_t at = text.find("[[map]]"); at != std::string::npos; at = text.find("[[map]]", at + 1))
+                     ++maps;
+                 if (maps != 3) fail("keymap.toml has " + std::to_string(maps) + " rules, expected 3:\n" + text);
+                 return trigger("Edit", "Keymap...");
+             }},
+            {"reopened as saved; Restore Defaults",
+             [editor_shows] {
+                 QWidget* d = window_titled("Keymap");
+                 if (!d) return false;
+                 editor_shows(d, "unicomp", 3, "reopened");
+                 return click(d, "Restore Defaults");
+             }},
+            {"Restore Defaults asks",
+             [] {
+                 QMessageBox* b = message_box("Restore the default keymap");
+                 if (!b) return false;
+                 shot(b, "keymap-restore-asks");
+                 press(b, QMessageBox::Yes);
+                 return true;
+             }},
+            {"defaults: PCOMM with no changes",
+             [editor_shows] {
+                 QWidget* d = window_titled("Keymap");
+                 if (!d || QApplication::activeModalWidget() != d) return false;
+                 editor_shows(d, "pcomm", 0, "after Restore Defaults");
+                 shot(d, "keymap-defaults");
+                 return click(d, "OK");
+             }},
+            {"exit",
+             [] {
+                 if (QApplication::activeModalWidget()) return false;
+                 return trigger("File", "Exit");
+             }},
+        };
+        after = [keymap] {
+            const std::string text = read_file(keymap);
+            if (text.find("base = \"pcomm\"") == std::string::npos || text.find("[[map]]") != std::string::npos)
+                fail("after Restore Defaults keymap.toml is not PCOMM with no rules:\n" + text);
         };
     } else if (scenario == "foreign") {
         // A profile from outside the profiles folder is asked about first;
@@ -706,7 +1000,7 @@ int main(int argc, char** argv) {
             {"idle, no profile",
              [] {
                  if (QApplication::activeModalWidget()) return false;
-                 if (status_text() != "no profile") fail("status bar: " + status_text());
+                 if (status_text() != "No profile") fail("status bar: " + status_text());
                  return trigger("File", "Exit");
              }},
         };

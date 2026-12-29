@@ -146,6 +146,7 @@ public:
     KeyResult key_data(uint8_t ebcdic) override;
     KeyResult key_function(Key key) override;
     KeyResult key_aid(Aid aid) override;
+    KeyResult pointer_event(const PointerEvent& ev) override;
     void set_record_sink(RecordSink sink) override { sink_ = std::move(sink); }
     void set_device_ready(bool ready) override;
     bool device_ready() const { return device_ready_; }
@@ -174,6 +175,7 @@ private:
     void cmd_write_to_display(const std::vector<uint8_t>& d, size_t& i);
     void cmd_write_error_code(const std::vector<uint8_t>& d, size_t& i, bool window);
     void cmd_read(uint8_t cmd, uint8_t cc0, uint8_t cc1);
+    void clear_read();   // no read pending, nor its control characters
     void cmd_roll(uint8_t b1, uint8_t top, uint8_t bottom);
     void cmd_write_structured_field(const std::vector<uint8_t>& d, size_t& i);
     void check_continued_entry(uint16_t ffw, const std::vector<uint16_t>& fcws) const;   // FR 15-25
@@ -241,6 +243,12 @@ private:
     bool aid_includes_data(uint8_t aid, uint8_t cmd = 0x42) const;
     void set_mdt(Field& f) { f.ffw = uint16_t(f.ffw | 0x0800); }
 
+    // Pointing device (pointer.cpp).
+    std::string pointer_row_text(int row) const;
+    KeyResult pointer_left_press(int addr);
+    KeyResult pointer_hot_spot(int addr, bool right);
+    KeyResult pointer_menu_choice(const std::string& number);
+
     EngineOptions opt_;
     RecordSink sink_;
     int rows_ = 24, cols_ = 80;
@@ -282,7 +290,14 @@ private:
     uint8_t hex_ = 0;
     uint8_t hex_high_ = 0;
 
+    // Address where the last left-button press positioned the text cursor
+    // (FR 17, left button pressed, step 9), -1 if it did something else: a
+    // double click there is Enter.
+    int pointer_positioned_ = -1;
+
     uint8_t read_cmd_ = 0;            // pending 42 / 52 / 82, or 0
+    uint8_t read_cc0_ = 0;            // the pending read's control characters,
+    uint8_t read_cc1_ = 0;            // applied once the read is serviced
     uint8_t pending_aid_ = 0;         // AID held until the next read
     int pending_aid_cursor_ = 0;
 

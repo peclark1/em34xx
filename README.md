@@ -12,7 +12,7 @@ terminals and runs the terminal's own firmware:
 
 The 3270 models are new in v0.4 and still in bring-up: they boot, save
 their setup, connect, and take keyboard input, but have no printer session
-yet (planned for v0.5.1; v0.5 prints from the 5250 terminals). What is known and what is
+yet (tentatively planned for v0.6; v0.5 prints from the 5250 terminals). What is known and what is
 still a hypothesis for each model is in `docs/bringup-*.md`;
 [docs/models.md](docs/models.md) lists the models and variants.
 
@@ -22,14 +22,16 @@ still a hypothesis for each model is in `docs/bringup-*.md`;
 
 Windows builds (`em34xxw.exe`, Windows 7 and later) and macOS builds
 (`em34xx.app`, macOS 11 and later, Apple silicon and Intel) are on the
-[releases page](https://github.com/cyberdotgent/em34xx/releases).
+[releases page](https://github.com/cyberdotgent/em34xx/releases). On Linux
+and FreeBSD, build em34xx-qt, the Qt 6 GUI, from source (see
+[Building](#building)).
 
 ## ROMs
 
 ROM images are not included. Dump them from your own terminal. On first
-start, em34xxw or em34xx.app asks for them and checks them by SHA-256; the
-expected files are listed in [roms/ROMS.md](roms/ROMS.md). The emulator
-contains no code or data from the ROMs.
+start, em34xxw, em34xx.app or em34xx-qt asks for them and checks them by
+SHA-256; the expected files are listed in [roms/ROMS.md](roms/ROMS.md). The
+emulator contains no code or data from the ROMs.
 
 ## Using em34xxw
 
@@ -95,6 +97,12 @@ cmake --preset mingw-x64-release && cmake --build --preset mingw-x64-release
 
 Use `mingw-x86-release` for 32-bit.
 
+Visual Studio 2026 builds with the same `debug` and `release` presets: open
+the folder in Visual Studio, or run them from a developer shell, with
+`VCPKG_ROOT` set. CI builds the `release` preset this way, warnings as
+errors, and runs the fast tests. The Windows 7 release builds are the
+MinGW-w64 ones.
+
 On a Mac, `macos-release` builds everything, em34xx.app included, as
 universal binaries (arm64 + x86_64); `release` builds for the Mac's own
 architecture only:
@@ -109,6 +117,7 @@ Programs:
 | --- | --- |
 | `em34xxw` | the Windows GUI |
 | `em34xx.app` | the macOS GUI |
+| `em34xx-qt` | the Linux and FreeBSD GUI (Qt 6) |
 | `em34xx` | SDL3 window with a debug monitor and GDB stub |
 | `em34xx-headless` | the same without a window |
 | `tn5250-probe` | stand-alone TN5250 client for testing |
@@ -134,11 +143,22 @@ controller [docs/bringup-3483.md](docs/bringup-3483.md) and
   TN5250 print on the 3477, 3486 and 3487. The terminals' other printer
   types and the 3486/3487 Two-Display-Printer mode are not supported.
   Status: [docs/printing.md](docs/printing.md).
-- **v0.5.1, 3270 printing.** Printer sessions (TN3270E) on the 3270
-  terminals, into the same built-in printer.
+- **v0.5.1, mouse and clipboard.** A mouse on the 3486 and 3487
+  (a per-connection setting), text selection with copy and paste
+  (multiline paste included), Copy Screen as Image, printer status
+  reported to the 5250 host, TN3270 screen sizes negotiated from the
+  terminal, the terminal's piezo on the host's audio output, a Unicomp
+  PC/5250 keymap, and builds with Visual Studio.
+- **v0.5.2, TWX1.** A 5250 terminal connected to a simulated or bridged
+  twinax controller over TCP
+  ([docs/twinax-link.md](docs/twinax-link.md)), and TLS settings per
+  session.
 - **v0.6, graphics.** Graphics on the 5250 terminals, together with test
   programs on IBM i that produce known graphics, so that the emulator's
   output can be checked against them.
+- **v0.6, 3270 printing (tentative).** Printer sessions (TN3270E) on the
+  3270 terminals, into the same built-in printer. It may be dropped: there
+  is no easy way to test it yet.
 
 ## Contributing
 

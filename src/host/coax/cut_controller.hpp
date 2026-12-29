@@ -70,6 +70,7 @@ public:
     bool disconnect_station(unsigned address) override;
     std::string describe() const override;
     std::vector<LineSessionStatus> session_status() const override;
+    PasteFeedback paste_feedback() const override;
     unsigned sessions_started() const { return cycle_.sessions_started(); }
 
     void from_terminal(const CoaxMessage& msg) override;
@@ -115,6 +116,7 @@ private:
     bool held_ = false;             // closed until the terminal is reset
     // Shift, Alt and Caps Lock state, and the typing keys' characters.
     wsc::KeyboardMap keys_{0x82};
+    PasteFeedback paste_feedback_;
     bool break_next_ = false;       // F0 seen: the next code is a break
     Phase phase_ = Phase::Probe;
     struct Pending {

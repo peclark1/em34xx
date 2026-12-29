@@ -118,10 +118,10 @@ TEST_CASE("twinax engine: poll is answered from the descriptor") {
     const TwinaxMessage after = r.send(poll(2));
     CHECK(after[1].data == 0x00);
     CHECK(((after[0].data ^ resp[0].data) & 0x01) == 0);
-    // A poll without ACK leaves the next byte in place.
+    // Once a poll with ACK took the next byte, polls without leave it in place.
     r.req = 0;
     r.eng->write_control(0, 0x10);
-    CHECK(r.send(poll(2, 0x10))[1].data == 0x45);
+    CHECK(r.send(poll(2, 0x30))[1].data == 0x45);
     r.req = 0;
     CHECK(r.send(poll(2, 0x10))[1].data == 0x45);
 
@@ -195,6 +195,49 @@ TEST_CASE("twinax engine: byte 2 goes out until a response carrying it is acknow
             CHECK(r.eng->loopback_latch() == 0x45);
         }
     }
+}
+
+TEST_CASE("twinax engine: a new response level goes out on a poll with ACK only") {
+    Rig r;
+    r.desc(0, 0x0A, 0x06);
+    r.desc(0, 0x0C, 0x00);
+    const auto ask = [&](uint8_t cmd) {
+        r.req = 0;
+        const TwinaxMessage resp = r.send(poll(2, cmd));
+        REQUIRE(resp.size() == 2);
+        return std::make_pair(resp[0].data & 0x01, int(resp[1].data));
+    };
+    const auto idle = ask(0x30);
+    r.desc(0, 0x0D, 0x45);
+    r.eng->write_control(0, 0x10);
+    // Without ACK: the former response, and no event that would tell the
+    // firmware that its byte is out. Busy is not part of the level.
+    CHECK(ask(0x10) == idle);
+    CHECK((r.req & 0x01) == 0);
+    r.req = 0x02;
+    CHECK((r.send(poll(2, 0x10))[0].data & 0x80) != 0);
+    CHECK(ask(0x10) == idle);
+    const auto key = ask(0x30);
+    CHECK((r.req & 0x01) != 0);
+    CHECK(key.first != idle.first);
+    CHECK(key.second == 0x45);
+    CHECK(ask(0x10) == key);
+
+    // The next byte, posted before the last one was acknowledged: that one
+    // stays in place until the poll with ACK, which takes the new one.
+    r.desc(0, 0x0D, 0x46);
+    r.eng->write_control(0, 0x10);
+    CHECK(ask(0x10) == key);
+    const auto next = ask(0x30);
+    CHECK(next.first != key.first);
+    CHECK(next.second == 0x46);
+
+    // Acknowledged, then a new post: still 00 at the old level without ACK.
+    CHECK(ask(0x30) == std::make_pair(next.first, 0));
+    r.desc(0, 0x0D, 0x47);
+    r.eng->write_control(0, 0x10);
+    CHECK(ask(0x10) == std::make_pair(next.first, 0));
+    CHECK(ask(0x30) == std::make_pair(next.first ^ 1, 0x47));
 }
 
 TEST_CASE("twinax engine: a printer session (register 5 bit 0) on the second channel reads byte 2 as held") {
@@ -402,7 +445,7 @@ TEST_CASE("twinax engine: back-to-back Activate Writes, each followed by polls")
     }
     CHECK(r.bus.peek8(0x2000) == 0x00);
     CHECK(r.bus.peek8(0x2000 + 600) == 0x03);
-    CHECK(r.bus.peek8(0x2000 + 1200 + 599) == uint8_t(6 + 599));
+    CHECK(r.bus.peek8(0x2000 + 1200 + 599) == uint8_t((6 + 599) & 0xFF));
 
     // A second Activate Write without a new Write Data is invalid: nothing
     // is stored and no end of message is reported.
@@ -412,6 +455,72 @@ TEST_CASE("twinax engine: back-to-back Activate Writes, each followed by polls")
     r.send(activate_write(2, 4, 0x90));
     CHECK((r.req & 0xFF) == 0x20);
     CHECK(r.bus.peek8(0x3000) == 0x40);
+}
+
+TEST_CASE("twinax engine: a late command waits while the firmware ends an Activate Write") {
+    struct Host : ScriptTwinaxHost {
+        bool untimed_line = true;
+        bool untimed() const override { return untimed_line; }
+    };
+    Rig r;
+    Host host;
+    r.eng->set_host([&host]() -> TwinaxHost* { return &host; });
+    r.desc(0, 0x0C, 0x00);
+    r.desc16(0, 6, 0x1F10);
+    r.desc(0, 5, 0x10);
+    const auto run_ms = [&](unsigned ms) {
+        for (uint64_t t = 0; t < ms * (kClock / 1000); t += 80) r.eng->tick(80);
+    };
+    const auto queued = [&]() { return (r.req & 0x02) != 0; };
+    arm_write(r, 0x2000, 4);
+    host.queue(activate_write(2, 4));
+    run_ms(2);
+    REQUIRE((r.req & 0x04) != 0);
+
+    SUBCASE("at once, \"activate done\" still to be served: taken") {
+        host.queue({{0x12, 2}});
+        run_ms(2);
+        CHECK(queued());
+    }
+    SUBCASE("later: after busy is dropped and the queue program is back") {
+        r.req = 0;
+        host.queue({{0x12, 2}});
+        run_ms(5);
+        CHECK_FALSE(queued());
+        r.bus.poke8(0x80, 0x84);   // the firmware's queue reset
+        r.eng->write_control(0, 0x80);
+        run_ms(5);
+        CHECK_FALSE(queued());
+        r.bus.poke8(0x80, 0x55);
+        run_ms(1);
+        CHECK(queued());
+        CHECK(r.bus.peek8(0x1F10) == 0x12);
+    }
+    SUBCASE("not for ever") {
+        r.req = 0;
+        host.queue({{0x12, 2}});
+        run_ms(25);
+        CHECK(queued());
+    }
+    SUBCASE("polls and the other station do not wait") {
+        r.req = 0;
+        host.queue(poll(2));
+        run_ms(2);
+        CHECK(host.take_received().size() == 1);
+        r.desc16(1, 6, 0x3910);
+        r.desc(1, 5, 0x10);
+        host.queue({{0x12, 5}});
+        run_ms(2);
+        CHECK((r.req & 0x0200) != 0);
+    }
+    SUBCASE("a host with the cable's timing: no wait") {
+        host.untimed_line = false;
+        r.req = 0;
+        host.queue({{0x12, 2}});
+        run_ms(2);
+        CHECK(queued());
+    }
+    r.eng->set_host(nullptr);
 }
 
 TEST_CASE("twinax engine: other commands are queued for the firmware") {
@@ -476,13 +585,13 @@ TEST_CASE("twinax engine: the two channels are independent") {
     CHECK(four.eng->channels() == 4);
 }
 
-TEST_CASE("twinax engine: toggle, response level and busy from pending events") {
+TEST_CASE("twinax engine: response level and busy from pending events; bit 5 stays clear on the line") {
     Rig r;
     r.desc(0, 0x0C, 0x00);
     const uint8_t a = r.send(poll(2))[0].data;
     // The previous response's event is still pending: busy.
     const uint8_t b = r.send(poll(2))[0].data;
-    CHECK(((a ^ b) & 0x20) != 0);
+    CHECK(((a | b) & 0x20) == 0);
     CHECK((a & 0x80) == 0);
     CHECK((b & 0x80) != 0);
     r.req = 0;
@@ -490,10 +599,27 @@ TEST_CASE("twinax engine: toggle, response level and busy from pending events") 
     r.eng->write_control(0, 0x10);
     const uint8_t c = r.send(poll(2))[0].data;
     CHECK(((b ^ c) & 0x01) != 0);
-    CHECK(((b ^ c) & 0x20) != 0);
+    CHECK((c & 0x20) == 0);
     r.req = 0;
     const uint8_t d = r.send(poll(2))[0].data;
     CHECK(((c ^ d) & 0x01) == 0);
+}
+
+TEST_CASE("twinax engine: poll status bit 5 alternates in loop-back") {
+    // The firmware's loop-back self-test needs it to; on the line it stays
+    // clear (docs/twinax-link.md).
+    Rig r;
+    r.desc(0, 0x0C, 0x00);
+    r.eng->set_wrap(true);
+    uint8_t seen[4];
+    for (uint8_t& s : seen) {
+        r.req = 0;
+        r.eng->inject(poll(2), false);
+        s = r.eng->loopback_latch();
+    }
+    CHECK(((seen[0] ^ seen[1]) & 0x20) != 0);
+    CHECK(((seen[1] ^ seen[2]) & 0x20) != 0);
+    CHECK(((seen[2] ^ seen[3]) & 0x20) != 0);
 }
 
 TEST_CASE("twinax engine: host line timing follows the CPU clock") {

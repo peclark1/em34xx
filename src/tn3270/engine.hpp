@@ -23,6 +23,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace em34xx {
@@ -85,6 +86,9 @@ public:
     // it, wrapping); 0 when the screen is unformatted.
     uint8_t field_attr(int addr) const;
     bool formatted() const;
+    // Visible alphanumeric input span at the cursor, clipped to the screen.
+    // Returns {-1, -1} at an attribute or in an unsuitable field.
+    std::pair<int, int> block_paste_span() const;
 
     // Operator side. type() enters an EBCDIC character at the cursor;
     // returns false (and sets the keyboard to "operator error") when the
@@ -101,6 +105,7 @@ public:
     bool operator_error() const { return opererr_; }
     unsigned take_alarms() { unsigned n = alarms_; alarms_ = 0; return n; }
     uint64_t generation() const { return gen_; }
+    uint64_t host_epoch() const { return host_epoch_; }
 
     // The Query Reply this terminal answers with (public for tests).
     std::vector<uint8_t> query_reply() const;
@@ -126,7 +131,7 @@ private:
     bool insert_ = false;
     bool opererr_ = false;
     unsigned alarms_ = 0;
-    uint64_t gen_ = 0;
+    uint64_t gen_ = 0, host_epoch_ = 0;
     uint8_t last_aid_ = uint8_t(Aid::None);
 };
 

@@ -50,40 +50,22 @@ telnet::TlsTrustHandler TlsTrustBroker::for_new_bridge() {
     };
 }
 
-HostLink::HostLink(Emulator& emu, AppConfig base, unsigned max_sessions, int max_printers, Tn5250HostFactory bridge,
-                   std::shared_ptr<TlsTrustBroker> trust)
-    : emu_(emu), base_(std::move(base)), max_sessions_(max_sessions), max_printers_(max_printers),
-      bridge_(std::move(bridge)), trust_(trust ? std::move(trust) : std::make_shared<TlsTrustBroker>()) {
-    // Started with a bridge on the line (--twinax-host tn5250): that is the
-    // connection to come back to.
-    if (base_.twinax.host == TwinaxHostKind::Tn5250 && base_.tn5250.configured()) {
+HostLink::HostLink(Emulator& emu, AppConfig base, const ModelInfo& info, AttachmentContext ctx)
+    : emu_(emu), base_(std::move(base)), info_(&info), ctx_(std::move(ctx)) {
+    if (!ctx_.trust) ctx_.trust = std::make_shared<TlsTrustBroker>();
+    // Started with a host connection on the line (--attachment tn5250, ...):
+    // that is the connection to come back to.
+    std::string ignored;
+    const Attachment* a = resolve_attachment(base_.attachment, info.line, ignored);
+    if (a && a->in_profiles) {
         last_ = base_;
         has_last_ = true;
     }
 }
 
 bool HostLink::connect(const AppConfig& cfg, std::string& message, std::string& error) {
-    const bool coax = emu_.with_machine([](Machine& m) { return m.line() == LineKind::Coax; });
-    if (!coax && !bridge_) {
-        error = "connect: the TN5250 bridge is not available in this build";
-        return false;
-    }
-    // The controller is chosen by the terminal's line. Twinax has the
-    // workstation controller with TN5250 sessions; a terminal on another
-    // line needs its own (src/host has none yet).
-    const LineKind line = emu_.with_machine([](Machine& m) { return m.line(); });
-    if (line == LineKind::Coax) return connect_coax(cfg, message, error);
-    if (line != LineKind::Twinax) {
-        error = std::string("connect: there is no controller for ") + line_kind_name(line) + " terminals in this build";
-        return false;
-    }
-    error = cfg.twinax.validate(max_sessions_, max_printers_);
-    if (error.empty()) error = cfg.tn5250.validate();
-    if (!error.empty()) {
-        error = "connect: " + error;
-        return false;
-    }
-    std::unique_ptr<TwinaxHost> host = bridge_(cfg.twinax, cfg.tn5250, error);
+    const Attachment* a = resolve_attachment(cfg.attachment, info_->line, error);
+    std::unique_ptr<LineHost> host = a ? a->make(cfg, *info_, ctx_, error) : nullptr;
     if (!host) {
         error = "connect: " + error;
         return false;
@@ -96,40 +78,18 @@ bool HostLink::connect(const AppConfig& cfg, std::string& message, std::string& 
     old.reset();
     last_ = cfg;
     has_last_ = true;
+    message = replaced ? "previous session closed; " : "";
+    if (a->scope == AttachmentScope::Cable) {
+        message += format("%s: connecting to the controller at %s:%u; it drives the whole cable\n", a->label,
+                          cfg.twinax.remote_host.c_str(), cfg.twinax.remote_port);
+        return true;
+    }
     std::string stations;
-    for (const StationConfig& st : cfg.twinax.effective_stations())
-        stations += format(" %u (%s)", st.address, station_type_name(st.type));
-    message = format("%sconnecting to %s:%u%s, station(s)%s; the controller goes on the line when the session is up\n",
-                     replaced ? "previous session closed; " : "", cfg.tn5250.host.c_str(), cfg.tn5250.port,
-                     cfg.tn5250.tls ? " (TLS)" : "", stations.c_str());
-    return true;
-}
-
-// A coax terminal: the CUT controller with a TN3270 session to the same
-// kind of endpoint (host, port, TLS).
-bool HostLink::connect_coax(const AppConfig& cfg, std::string& message, std::string& error) {
-    if (!coax_) {
-        error = "connect: the TN3270 controller is not available in this build";
-        return false;
-    }
-    error = cfg.tn5250.validate();
-    if (!error.empty()) {
-        error = "connect: " + error;
-        return false;
-    }
-    std::unique_ptr<CoaxHost> host = coax_(cfg.tn5250, error);
-    if (!host) {
-        error = "connect: " + error;
-        return false;
-    }
-    std::unique_ptr<LineHost> old = emu_.with_machine([&](Machine& m) { return m.swap_line_host(std::move(host)); });
-    const bool replaced = old && old->bridges_sessions();
-    old.reset();
-    last_ = cfg;
-    has_last_ = true;
-    message = format("%sconnecting to %s:%u%s (TN3270); the controller drives the terminal over coax\n",
-                     replaced ? "previous session closed; " : "", cfg.tn5250.host.c_str(), cfg.tn5250.port,
-                     cfg.tn5250.tls ? " (TLS)" : "");
+    if (a->line == LineKind::Twinax)
+        for (const StationConfig& st : cfg.twinax.effective_stations())
+            stations += format(" %u (%s)", st.address, station_type_name(st.type));
+    message += format("%s: connecting to %s:%u%s%s%s\n", a->label, cfg.tn5250.host.c_str(), cfg.tn5250.port,
+                      cfg.tn5250.tls ? " (TLS)" : "", stations.empty() ? "" : ", station(s)", stations.c_str());
     return true;
 }
 

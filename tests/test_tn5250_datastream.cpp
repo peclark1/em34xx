@@ -176,7 +176,7 @@ TEST_CASE("tn5250 datastream: Query reply (FR 15.27.2) claims only what the 3477
     CHECK(Bytes(q.begin() + 34, q.begin() + 37) == Bytes{0xF0, 0xC6, 0xC3});
     CHECK(q[37] == 0x02);                // keyboard ID
     CHECK(Bytes(q.begin() + 44, q.begin() + 46) == Bytes{0x01, 0x00});  // 256 input fields
-    CHECK(q[49] == 0x3B);
+    CHECK(q[49] == 0x7B);                // incl. Row 1/Column 1 fields
     CHECK(q[50] == 0x31);                // 27x132 + 24x80 + colour
     CHECK(q[53] == 0x01);                // byte 4 bit 7: WRITE ERROR CODE TO WINDOW
     for (size_t k = 51; k < q.size(); ++k)
@@ -526,4 +526,24 @@ TEST_CASE("tn5250 datastream: FCWs per field are limited and the largest save im
     CHECK(h.out.empty());
     REQUIRE(h.e.fields().size() == 256);
     CHECK(h.e.fields()[255].fcws.size() == kMaxFcws);
+}
+
+TEST_CASE("tn5250 datastream: Row 1/Column 1 field (RFC 1205 5.2)") {
+    Host h;
+    // SBA 1,0 then SF: the field starts at 1,1 and its attribute is discarded.
+    h.write({0x04, 0x40, 0x04, 0x11, 0x00, 0x08, 0x11, 0x01, 0x00, 0x1D, 0x40, 0x00, 0x24, 0x00, 0x03});
+    REQUIRE(h.out.empty());
+    REQUIRE(h.e.fields().size() == 1);
+    CHECK(h.e.fields()[0].start == 0);
+    CHECK(h.e.cell(0, 0).ch == 0x00);
+
+    // Column 0 on another row, or without an SF, is a parameter error.
+    h.write({0x04, 0x11, 0x00, 0x00, 0x11, 0x02, 0x00, 0x1D, 0x40, 0x00, 0x24, 0x00, 0x03});
+    CHECK(h.take().data == Bytes{0x10, 0x05, 0x01, 0x22});
+    h.write({0x04, 0x11, 0x00, 0x00, 0x11, 0x01, 0x00, 0xC1});
+    CHECK(h.take().data == Bytes{0x10, 0x05, 0x01, 0x22});
+
+    // A Row 1/Column 1 input field may not be nondisplay.
+    h.write({0x04, 0x11, 0x00, 0x00, 0x11, 0x01, 0x00, 0x1D, 0x40, 0x00, 0x27, 0x00, 0x03});
+    CHECK(h.take().data == Bytes{0x10, 0x05, 0x01, 0x30});
 }

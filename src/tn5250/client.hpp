@@ -28,6 +28,16 @@ using telnet::conn_state_name;
 // VAR, everything else as USERVAR.
 telnet::TelnetSettings telnet_settings_for(const TelnetConfig& cfg);
 
+// A system object name as RFC 2877 section 4 wants it: in upper case.
+std::string object_name(std::string name);
+
+// What is wrong with the NEW-ENVIRON variables a session would send, or ""
+// when nothing is: RFC 2877 section 3 allows 1024 bytes of environment
+// strings, and sections 4 and 5 (RFC 4777 section 8 for a printer) give the
+// lengths of the values the server defines. Checked on the list as it is
+// sent, the variables the client fills in itself included.
+std::string environment_error(const telnet::TelnetSettings& s);
+
 class Client : public DisplaySession {
 public:
     using TransportFactory = telnet::Connection::TransportFactory;
@@ -77,6 +87,7 @@ public:
     KeyResult key_data(uint8_t ebcdic) override { return engine_.key_data(ebcdic); }
     KeyResult key_function(Key key) override { return engine_.key_function(key); }
     KeyResult key_aid(Aid aid) override { return engine_.key_aid(aid); }
+    KeyResult pointer_event(const PointerEvent& ev) override { return engine_.pointer_event(ev); }
     void set_record_sink(RecordSink sink) override;
     void set_device_ready(bool ready) override { engine_.set_device_ready(ready); }
 

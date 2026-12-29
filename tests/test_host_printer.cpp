@@ -95,8 +95,11 @@ TEST_CASE("host printer: the raw bytes go to the capture file too") {
         REQUIRE(p.capture_to(cap, error));
         send(p, "AB\f");
     }
-    std::ifstream in(cap, std::ios::binary);
-    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string raw;
+    {   // closed before the directory goes: Windows will not remove an open file
+        std::ifstream in(cap, std::ios::binary);
+        raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
     CHECK(raw == "AB\f");
     fs::remove_all(dir);
 }

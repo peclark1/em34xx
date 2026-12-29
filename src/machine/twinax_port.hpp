@@ -85,6 +85,10 @@ public:
     // Controller -> terminal. Non-blocking; returns false when the host has
     // nothing to send at the current emulated time.
     virtual bool to_station(TwinaxMessage& out) = 0;
+    // Whether the messages come without the cable's timing (from another
+    // process over a byte stream): one may then reach the terminal later
+    // than the controller would have sent it.
+    virtual bool untimed() const { return false; }
     // The last message sent got no response (see the contract above).
     virtual void no_response() {}
 };

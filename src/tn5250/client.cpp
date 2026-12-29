@@ -34,7 +34,7 @@ telnet::TelnetSettings telnet_settings_for(const TelnetConfig& cfg) {
         env.erase(it);
         return v;
     };
-    if (!cfg.device_name.empty()) add("DEVNAME", cfg.device_name, true);
+    if (!cfg.device_name.empty()) add("DEVNAME", object_name(cfg.device_name), true);
     env.erase("DEVNAME");
     const ebcdic::CodePage* cp = ebcdic::CodePage::find(cfg.codepage);
     const std::string kbd = take("KBDTYPE", cp ? cp->kbdtype() : "");
@@ -54,6 +54,32 @@ telnet::TelnetSettings telnet_settings_for(const TelnetConfig& cfg) {
         add(n, kv.second, !standard);
     }
     return s;
+}
+
+std::string object_name(std::string name) {
+    for (char& c : name)
+        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+    return name;
+}
+
+std::string environment_error(const telnet::TelnetSettings& s) {
+    size_t total = 0;
+    for (const auto& v : s.environment) {
+        total += v.name.size() + v.value.size();
+        size_t limit = 0;
+        const std::string& n = v.name;
+        if (n == "KBDTYPE") limit = 3;
+        else if (n == "CODEPAGE" || n == "CHARSET") limit = 5;
+        else if (n == "DEVNAME" || n == "USER" || n == "IBMCURLIB" || n == "IBMIMENU" || n == "IBMPROGRAM" ||
+                 n == "IBMMSGQNAME" || n == "IBMMSGQLIB")
+            limit = 10;
+        if (limit && v.value.size() > limit)
+            return format("tn5250 environment variable %s is longer than %zu characters", n.c_str(), limit);
+    }
+    if (total > 1024)
+        return format("tn5250 environment variables come to %zu bytes, more than the 1024 of RFC 2877 section 3",
+                      total);
+    return {};
 }
 
 namespace {
@@ -91,6 +117,7 @@ bool Client::start(std::string& error) {
     const TelnetConfig& cfg = conn_.config();
     if (!cfg.configured()) { error = "tn5250 host is not configured"; return false; }
     error = cfg.validate();
+    if (error.empty()) error = environment_error(telnet_settings_for(cfg));
     if (!error.empty()) return false;
     return conn_.start(error);
 }

@@ -388,6 +388,7 @@ void Monitor::register_commands() {
         [this](A a) { return cmd_disconnect(a); });
     add("key", {}, "[+|-]name ...", "press and release host keys (HID names, e.g. enter f3 a 0x28)", [this](A a) { return cmd_key(a); });
     add("burnin", {}, "[off|slow|fast|hyper|expose SECONDS|reset]", "screen burn-in of the monitor's tube (screenshots): speed, age the tube with the current picture, or a new tube", [this](A a) { return cmd_burnin(a); });
+    add("mouse", {}, "dx dy [buttons] | at fx fy [buttons] | leave", "move the pointing device, experimental (counts, or at fractions 0-1 of the raster; buttons: 1 left, 2 right, 4 middle)", [this](A a) { return cmd_mouse(a); });
     add("eeprom", {"nvram"}, "[dump|save [file]|set addr byte]", "show, dump, save or edit the EEPROM (hex)", [this](A a) { return cmd_eeprom(a); });
     add("assert", {}, "expr [message]", "fail the script if expr is zero", [this](A a) { return cmd_assert(a); });
     add("echo", {}, "text", "print text", [this](A a) { return cmd_echo(a); });
@@ -1204,6 +1205,27 @@ bool Monitor::cmd_key(const std::vector<std::string>& a) {
     emu_.with_machine([&](Machine& m) {
         for (const HostKeyEvent& ev : events) m.key_event(ev);
     });
+    return true;
+}
+
+bool Monitor::cmd_mouse(const std::vector<std::string>& a) {
+    // mouse dx dy [buttons] | mouse at fx fy [buttons] | mouse leave
+    const bool at = a.size() > 1 && a[1] == "at";
+    const bool leave = a.size() == 2 && a[1] == "leave";
+    if (!leave && (at ? (a.size() < 4 || a.size() > 5) : (a.size() < 3 || a.size() > 4)))
+        return fail("usage: mouse dx dy [buttons] | mouse at fx fy [buttons] | mouse leave");
+    const size_t b = at ? 4 : 3;
+    const unsigned buttons = a.size() > b ? unsigned(std::atoi(a[b].c_str())) : 0u;
+    bool present = false;
+    emu_.with_machine([&](Machine& m) {
+        if (PointerSink* p = m.pointer()) {
+            present = true;
+            if (leave) p->pointer_left();
+            else if (at) p->pointer_at(std::atof(a[2].c_str()), std::atof(a[3].c_str()), buttons);
+            else p->pointer_event(std::atoi(a[1].c_str()), std::atoi(a[2].c_str()), buttons);
+        }
+    });
+    if (!present) return fail("no pointing device is plugged in (--mouse)");
     return true;
 }
 

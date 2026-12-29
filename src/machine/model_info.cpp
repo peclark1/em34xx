@@ -63,4 +63,15 @@ std::string variant_label(const ModelInfo& model, const ModelVariant& variant) {
     return std::string(protocol) + ", " + variant.description;
 }
 
+std::string pointing_device_error(const ModelInfo& model, const std::string& device) {
+    if (device.empty() || device == "none") return {};
+    for (const std::string& d : model.pointing_devices)
+        if (d == device) return {};
+    if (model.pointing_devices.empty())
+        return "model " + model.name + " has no pointing-device port for a " + device;
+    std::string list;
+    for (const std::string& d : model.pointing_devices) list += (list.empty() ? "" : ", ") + d;
+    return "model " + model.name + " takes no pointing device '" + device + "' (" + list + ")";
+}
+
 } // namespace em34xx

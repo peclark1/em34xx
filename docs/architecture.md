@@ -17,7 +17,7 @@
             Machine: I86 CPU  <->  Bus  <->  devices (model-specific)
                                     |             |
                               RAM / ROM      Twinax link engine  <->  TwinaxHost
-                                                                     (none / script / wsc / tn5250)
+                                                                     (none / script / wsc / tn5250 / twx1)
                                              coax adapter (3483, 3472) <-> CoaxHost
                                                                      (CUT controller + TN3270)
 ```
@@ -34,6 +34,7 @@ em34xx_emu        util, cpu, bus, rom, machine   (Machine, Emulator, Cpu, interf
   ^-- em34xx_host       host (minus the bridge)  Twinax hosts, workstation controller
   |     ^-- em34xx_telnet   telnet, ebcdic, tn5250, tn3270   every host session (below)
   |     ^-- em34xx_bridge   host/twinax/wsc/tn5250_bridge  controller + TN5250 sessions
+  |                         host/remote                    a controller reached over TCP (TWX1)
   |     ^-- em34xx_coax     host/coax            CUT controller + TN3270 session
   ^-- em34xx_present    present                  CRT rendering, display profiles
 em34xx_runtime    config, app                    Application, HostLink, printer  (-> machines, host, bridge, coax, present, pcl, tray)
@@ -133,8 +134,8 @@ watchpoints, `Machine::trace_hook`, the unmapped-access log); nothing in
 
 ## Application
 
-`src/app/application.hpp` wires configuration -> ROMs -> machine -> Twinax
-host or TN5250 bridge -> run loop -> shutdown and exit code; each `main()`
+`src/app/application.hpp` wires configuration -> ROMs -> machine -> the
+attachment's controller (below) -> run loop -> shutdown and exit code; each `main()`
 is three lines. Developer tooling plugs in as an `AppTooling`
 (`src/devtools/dev_tools.hpp`): it starts the GDB stub, runs the `--rc`
 script, decides whether the CPU starts (`-S`, `--gdb-wait`), owns the main
@@ -157,6 +158,78 @@ battery RAM written first so the new machine reads it back).
 console. Front ends that must own the process run loop (Cocoa) call `start()`,
 drive the emulator from their loop, then `request_quit()` and `finish()`
 instead of `main()`.
+
+## Attachments
+
+An attachment is how the terminal's line reaches a host: what sits at the
+other end of the cable. Every kind this build has is one entry in
+`attachments()` (`src/app/attachments.hpp`), and nothing else in the tree
+names a kind:
+
+| id | Line | Scope | Settings | What it is |
+| --- | --- | --- | --- | --- |
+| `tn5250` | Twinax | session | host, port, TLS, device name | the workstation controller with a TN5250 session per station ([twinax-bridge.md](twinax-bridge.md)); the Twinax default |
+| `twx1` | Twinax | cable | host, port | the cable carried over TCP to a controller elsewhere ([twinax-link.md](twinax-link.md)) |
+| `tn3270` | coax | session | host, port, TLS, LU name | the CUT controller with a TN3270 session; the coax default |
+| `none`, `script`, `wsc` | Twinax | cable | none | nothing on the line, frames from the monitor, the local controller: developer kinds, not in profiles |
+
+An entry holds the id (the name on the command line, in the configuration
+file and in profiles), the label the Protocol drop-downs show, the line, the
+scope, the settings it uses (`AttachmentField`), the conventional ports,
+whether profiles offer it, and the factory that
+builds its `LineHost` from an `AppConfig`, the terminal's `ModelInfo` and an
+`AttachmentContext` (the unit's variant, the front end's TLS trust broker,
+the printer's end-of-job callback).
+
+Who reads the list:
+
+- `--attachment KIND` (and its old name `--twinax-host`) and the
+  configuration file's `attachment` (or `twinax.host`) take the ids, and
+  `--help` lists them (`config/config.cpp`).
+- A profile session's `protocol` is an id; absent, the line's default
+  (`default_attachment()`), so every profile saved before there were kinds
+  opens as TN5250 or TN3270 (`config/profile.cpp`).
+- `Application::build_machine()` and `HostLink::connect()` resolve the id
+  for the terminal's line (`resolve_attachment()`) and call the factory.
+- The profile editors fill their Protocol drop-down from
+  `profile_attachments(line)` and show the fields the chosen kind uses.
+
+**Scope.** A per-session kind sets the terminal's sessions up one by one,
+each with its own host. A cable kind carries the whole line over one
+connection: every station address goes to the controller at the other end,
+which decides what each session shows. One cable cannot be both, so a
+profile has one protocol for all its used sessions, and with a cable kind
+only session 1 is used (`Profile::validate()`; the editors have one
+Protocol above the sessions, and show no session tabs for a cable kind).
+The cable's printer settings are session 1's in the profile.
+
+### Adding an attachment
+
+1. **The controller.** Implement the line's host interface: `TwinaxHost`
+   (`machine/twinax_port.hpp`) or `CoaxHost` (`machine/coax_port.hpp`).
+   Put it under `src/host/` in a library of its own if it needs one (sockets,
+   a driver), give its directory a layer in `cmake/check_layers.cmake`, and
+   link it into `em34xx_runtime`. The emulation thread calls the host on
+   every poll: it must never wait on a network or a device there; do that
+   work on a thread of its own (as `host/remote` and the telnet sessions
+   do). Return `true` from `bridges_sessions()` when the user should be able
+   to Disconnect it and the terminal should come back to it after a reset.
+2. **The entry.** Add one line to `attachments()` with its id, label,
+   line, scope, fields, ports and factory. The factory checks what
+   the kind needs (`error` says what is missing) and builds the host.
+3. **Its settings.** A kind uses the fields of a profile session it
+   declares (`kFieldHost`, `kFieldPort`, `kFieldTls`, `kFieldDeviceName`);
+   the editors show only those. Per-session kinds read the session
+   endpoint from `AppConfig::tn5250` and the stations from
+   `AppConfig::twinax` (`profile_connect_config()` builds both from a
+   profile); cable kinds read session 1's host and port from
+   `TwinaxConfig::remote_host` and `remote_port`. A kind that needs a
+   setting none of these hold adds a field to the profile, `AttachmentField`
+   and the three editors.
+4. **Offer it.** `in_profiles = true` puts it in the profile editors'
+   Protocol drop-down for its line, with no change to the dialogs; the
+   command line and configuration file know it from step 2. Tests:
+   `tests/test_attachments.cpp`.
 
 ## Front ends
 
@@ -215,9 +288,17 @@ What it uses:
   (per-bridge memory of accepted certificates). Without a handler (SDL,
   monitor) the configured behaviour is unchanged. Details in
   [tn5250.md](tn5250.md).
-- **Sound.** `Machine::set_audio_sink(AudioSink*)` (`machine/peripherals.hpp`):
-  `tone(on, hz)`, `speaker(on)`, `click()` arrive on the emulation thread
-  under the machine lock; queue them for the audio thread.
+- **Sound.** Devices report the alarm and clicks with their levels
+  (`AudioSink`, `machine/peripherals.hpp`); the machine stamps them with
+  the emulated time and hands them to its `SoundOutput`
+  (`Machine::set_sound_output`), on the emulation thread under the machine
+  lock. The Application gives every machine it builds, when it has a front
+  end, one `PiezoSynth` played by an `AudioOutput` (`em34xx_sound`,
+  `src/sound`): the terminal's piezo on the host's default output, in
+  every front end alike, with no front-end code. `--no-sound`
+  (`[sound] enabled = false`) and `Application::set_sound()` switch it
+  off; the GUIs keep the choice in `settings.toml` and show it in
+  Settings. Details in [sound.md](sound.md).
 - **Control.** The Application API above.
 
 A new front end (as `em34xxw` and `em34xx.app` were added): an

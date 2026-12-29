@@ -4,6 +4,7 @@
 // in-process server using a certificate generated at test time.
 #include "app/host_link.hpp"
 #include "config/config.hpp"
+#include "config/profile.hpp"
 #include "host/host_config.hpp"
 #include "telnet/socket.hpp"
 #include "telnet/tls_policy.hpp"
@@ -1134,6 +1135,55 @@ Asked run_client_asking(TelnetConfig cfg, const std::string& host, uint16_t port
 }
 
 } // namespace
+
+TEST_CASE("TLS transport (OpenSSL): two sessions of a profile, each with its own TLS settings") {
+    std::signal(SIGPIPE, SIG_IGN);
+    const TestCert one("DNS:localhost"), two("DNS:localhost");
+    REQUIRE(one.sha256 != two.sha256);
+    // Session `i` of the profile, connected to a server with certificate `tc`.
+    const auto connect = [](const Profile& p, unsigned i, const TestCert& tc, int max_version = 0) {
+        AppConfig base, c;
+        base.model = "3477";
+        std::string err;
+        REQUIRE(profile_connect_config(p, base, TlsVersion::Tls1_2, c, err));
+        REQUIRE(c.twinax.stations.size() == 2);
+        apply_station_tls(c.tn5250, c.twinax.stations[i]);
+        TestServer srv(tc, TLS1_2_VERSION, max_version);
+        return run_client(c.tn5250, "127.0.0.1", srv.port).connected;
+    };
+    Profile p;
+    p.session(0) = {"one.example", 992, "", "", true, {}};
+    p.session(1) = {"two.example", 992, "", "", true, {}};
+
+    SUBCASE("each its own trusted certificate") {
+        for (unsigned i : {0u, 1u}) p.session(i).tls_mode = ProfileTlsMode::Fingerprint;
+        p.session(0).cert_sha256 = format_sha256_fingerprint(one.sha256);
+        p.session(1).cert_sha256 = format_sha256_fingerprint(two.sha256);
+        CHECK(connect(p, 0, one));
+        CHECK(connect(p, 1, two));
+        CHECK_FALSE(connect(p, 0, two));
+        CHECK_FALSE(connect(p, 1, one));
+    }
+    SUBCASE("one accepts any certificate, the other does not") {
+        for (unsigned any : {0u, 1u}) {
+            CAPTURE(any);
+            p.session(any).tls_mode = ProfileTlsMode::AcceptAll;
+            p.session(1 - any).tls_mode = ProfileTlsMode::System;
+            CHECK(connect(p, any, one));
+            CHECK_FALSE(connect(p, 1 - any, one));
+        }
+    }
+    SUBCASE("one asks for TLS 1.3, the other takes 1.2") {
+        for (unsigned i : {0u, 1u}) p.session(i).tls_mode = ProfileTlsMode::AcceptAll;
+        for (unsigned strict : {0u, 1u}) {
+            CAPTURE(strict);
+            p.session(strict).tls_min_version = "1.3";
+            p.session(1 - strict).tls_min_version = "1.2";
+            CHECK_FALSE(connect(p, strict, one, TLS1_2_VERSION));
+            CHECK(connect(p, 1 - strict, one, TLS1_2_VERSION));
+        }
+    }
+}
 
 TEST_CASE("TLS transport (OpenSSL): validity period errors are reported apart from trust") {
     std::signal(SIGPIPE, SIG_IGN);

@@ -5,9 +5,8 @@
 //   firmware <-> [model-specific link device] <-> TwinaxHost <-> network/script
 //
 // The frame and the TwinaxHost contract live in machine/twinax_port.hpp (the
-// emulator core owns the line); this file adds the controllers that do not
-// need the TN5250 client: the scripted host and the configuration-only
-// TN5250 placeholder, and the factory that picks one from the configuration.
+// emulator core owns the line); this file adds the scripted host. Which
+// controller goes on the line is the attachment's (app/attachments.hpp).
 #pragma once
 
 #include "host/host_config.hpp"
@@ -44,32 +43,7 @@ private:
     uint64_t no_response_count_ = 0;
 };
 
-// Configuration-only stand-in for the TN5250 bridge, used when no bridge
-// factory is linked in (see make_twinax_host). It never drives the line.
-class Tn5250TwinaxHost : public TwinaxHost {
-public:
-    explicit Tn5250TwinaxHost(TelnetConfig cfg) : cfg_(std::move(cfg)) {}
-    const char* kind() const override { return "tn5250"; }
-    void from_station(const TwinaxMessage& msg) override;
-    bool to_station(TwinaxMessage&) override { return false; }
-    std::string describe() const override;
-
-private:
-    TelnetConfig cfg_;
-};
-
-// Builds the TN5250 bridge (wsc::make_tn5250_bridge, in the em34xx_bridge
-// library, which needs the TN5250 client). make_twinax_host() validates the
-// configuration and then calls it; without one it falls back to the
-// configuration-only Tn5250TwinaxHost placeholder.
-using Tn5250HostFactory = std::function<std::unique_ptr<TwinaxHost>(const TwinaxConfig&, const TelnetConfig&,
-                                                                    std::string& error)>;
-
 // Told, on the emulation thread, that a printer station has printed a job.
 using PrintJobEnd = std::function<void(unsigned station)>;
-
-std::unique_ptr<TwinaxHost> make_twinax_host(const TwinaxConfig& twinax, const TelnetConfig& tn5250,
-                                             std::string& error, const Tn5250HostFactory& tn5250_factory = nullptr,
-                                             PrintJobEnd print_job_end = nullptr);
 
 } // namespace em34xx

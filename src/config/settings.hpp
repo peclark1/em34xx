@@ -17,6 +17,9 @@
 //   burn_in = "slow"          screen burn-in: "off", "slow", "fast" or
 //                             "hyper" (present/burn_in.hpp); one tube for
 //                             the whole application, kept in tube.burn
+//   [sound]
+//   enabled = true            the terminal's alarm and clicker play (false =
+//                             silent, as --no-sound)
 //   [window]
 //   zoom = 1.0                1.0, 1.5 or 2.0: picture size relative to the
 //                             presented frame, times the DPI scale
@@ -45,6 +48,7 @@ struct AppSettings {
     TlsVersion tls_min_version = TlsVersion::Tls1_2;
     double zoom = 1.0;
     BurnSpeed burn_in = BurnSpeed::Slow;
+    bool sound = true;   // the terminal's alarm and clicker play
     WindowPlacement window;
     bool startup_open = false;
     std::string startup_profile;   // profile name (file stem in profiles\)

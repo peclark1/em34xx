@@ -49,6 +49,67 @@ TEST_CASE("FR 15-105/106: a read's control characters act after the held AID is 
     CHECK(h.e.take_alarms() == 1);
 }
 
+TEST_CASE("FR 15.10, 15.11: a read with no AID held keeps its control characters until it is serviced") {
+    // SST's Hardware Service Manager (OS/400 V4R4) unlocks with the WTD and
+    // then sends Read MDT Fields with CC0 20 (reset pending AID, lock
+    // keyboard) [observed: issue #25]. The lock waits for the AID; applied
+    // when the read arrived, it locked out the AID the read needs.
+    Host h;
+    h.write(unlocked_field_screen());
+    h.write({0x04, 0x52, 0x20, 0x00});
+    CHECK(h.out.empty());
+    CHECK(h.e.read_pending());
+    CHECK_FALSE(h.e.indicators().keyboard_locked);
+    h.type("ABC");
+    CHECK(h.e.key_aid(Aid::Enter) == KeyResult::Accepted);
+    REQUIRE(h.out.size() == 1);
+    CHECK(h.take().data == cat({{0x02, 0x05, 0xF1}, {0x11, 0x02, 0x02}, eb("ABC")}));
+    CHECK_FALSE(h.e.read_pending());
+    CHECK(h.e.indicators().keyboard_locked);
+}
+
+TEST_CASE("FR 15.10, 15.11: a pending read's CC0 and CC1 act after the AID's reply, both of them") {
+    Host h;
+    h.write(unlocked_field_screen());
+    // Read MDT, CC0 = reset MDT of non-bypass fields and null them (110),
+    // CC1 = unlock keyboard, alarm.
+    h.write({0x04, 0x52, 0xC0, 0x0C});
+    CHECK(h.e.take_alarms() == 0);            // nothing yet
+    h.type("ABC");
+    CHECK(h.e.cell(1, 1).ch != 0x00);
+    CHECK(h.e.key_aid(Aid::Enter) == KeyResult::Accepted);
+    REQUIRE(h.out.size() == 1);
+    // The reply carries the field as typed; then CC0 nulls it and resets
+    // its MDT, and CC1 sounds the alarm and unlocks the keyboard that the
+    // AID locked.
+    CHECK(h.take().data == cat({{0x02, 0x05, 0xF1}, {0x11, 0x02, 0x02}, eb("ABC")}));
+    CHECK(h.e.cell(1, 1).ch == 0x00);
+    CHECK_FALSE(h.e.fields()[0].mdt());
+    CHECK(h.e.take_alarms() == 1);
+    CHECK_FALSE(h.e.indicators().keyboard_locked);
+}
+
+TEST_CASE("FR 15.3, 15.21: Clear Unit drops a pending read's control characters; Save/Restore keeps them") {
+    Host h;
+    h.write(unlocked_field_screen());
+    h.write({0x04, 0x52, 0x00, 0x04});        // pending, CC1 = alarm
+    h.write({0x04, 0x02});                    // Save Screen
+    REQUIRE(h.out.size() == 1);
+    const Bytes img(h.out.front().data.begin() + 2, h.out.front().data.end());
+    h.out.clear();
+    h.write(unlocked_field_screen());         // Clear Unit: the read is gone
+    CHECK_FALSE(h.e.read_pending());
+    h.write({0x04, 0x42, 0x00, 0x00});        // a new read without an alarm
+    h.e.key_aid(Aid::Enter);
+    h.out.clear();
+    CHECK(h.e.take_alarms() == 0);
+    h.write(cat({{0x04, 0x12}, img}));        // Restore: the first read is back
+    REQUIRE(h.e.read_pending());
+    h.e.key_aid(Aid::Enter);
+    CHECK(h.out.size() == 1);
+    CHECK(h.e.take_alarms() == 1);
+}
+
 TEST_CASE("FR 15-8, 15-17: a keyboard lock the host sets during an operator error survives Reset") {
     Host h;
     h.write(unlocked_field_screen());

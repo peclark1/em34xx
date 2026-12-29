@@ -7,7 +7,11 @@
 // Set Mode, two after), the 16/64-byte queue, the exception latch and its
 // gating, preactivate + Activate Read/Write, the display buffer commands the
 // controller uses, the indicators, a 7-key keyboard queue with response
-// levels, line parity errors, and a printer personality.
+// levels, line parity errors, and a printer personality. As a 3486/3487
+// (`is_348x`) it also has what docs/twinax-bridge.md, "Pointing device",
+// records as observed: Read Info C0, the third Write Control Data byte, the
+// record selection and read, and button events offered through outstanding
+// status for two polls.
 #pragma once
 
 #include "host/host_config.hpp"
@@ -27,6 +31,8 @@ struct FakeStationOptions {
     bool is_3477 = true;            // answers Read Info with "3477" VPD
     uint8_t printer_id = 0x2D;      // 5219 (3812 SCS emulation)
     unsigned busy_polls = 1;        // polls answered busy after each queue load / activate
+    bool is_348x = false;           // answers Read Info C0 with "3487" VPD
+    bool pointer = false;           // a pointing device is attached (348x only)
 };
 
 class FakeStation {
@@ -47,6 +53,10 @@ public:
     void inject_parity_error() { lpe_next_ = true; }   // the next queue load arrives corrupted
     void latch_exception(uint8_t code);    // e.g. 0x0A overrun
     void press(uint8_t scan);              // into the 7-key queue
+    // A button event: an event code per button (1 pressed, 2 released, 3
+    // double click) and the pointer's buffer address. Only queued while the
+    // controller has reporting on.
+    void pointer_event(uint8_t left, uint8_t right, uint8_t middle, unsigned position);
 
     // Observed state.
     bool set_mode_done() const { return set_mode_; }
@@ -67,6 +77,9 @@ public:
     unsigned loads() const { return loads_; }
     unsigned activate_writes() const { return activate_writes_; }   // accepted ones
     unsigned device_id_reads() const { return id_reads_; }          // Read Device ID commands
+    bool pointer_reporting() const { return pointer_reporting_; }
+    unsigned pointer_events_dropped() const { return pointer_dropped_; }   // offered twice, not read
+    unsigned pointer_events_read() const { return pointer_read_; }
     uint8_t printer_status = 0;    // poll byte 2 of a printer
     unsigned printer_clears() const { return clears_; }   // Clear commands to a printer
 
@@ -109,6 +122,15 @@ private:
     unsigned id_reads_ = 0;
     unsigned clears_ = 0;
     std::vector<uint8_t> printed_;
+
+    bool native_info_ = false;       // Read Info C0 was processed
+    bool bad_info_ = false;          // a 3477 was sent an unknown Read Info: stuck
+    bool pointer_reporting_ = false;
+    uint8_t record_ = 1;             // selected by 09 09 n
+    std::deque<std::vector<uint8_t>> pointer_events_;
+    unsigned pointer_offers_ = 0;    // polls that showed the front event
+    unsigned pointer_dropped_ = 0;
+    unsigned pointer_read_ = 0;
 };
 
 } // namespace test

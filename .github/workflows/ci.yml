@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # CI: Linux build and tests, Windows x64 build (MinGW cross-compile, the same
-# toolchain as the local mingw-x64-release preset) and macOS universal build
+# toolchain as the local mingw-x64-release preset), Windows x64 MSVC build
+# and tests (release preset, Visual Studio) and macOS universal build
 # and tests (macos-release preset), the Windows and macOS builds uploaded as
 # artifacts. A tag v* also publishes a GitHub release with the Windows build
 # and a SHA256SUMS file attached; the signed macOS build is added to that
@@ -123,6 +124,54 @@ jobs:
     outputs:
       name: ${{ steps.package.outputs.name }}
       version: ${{ steps.package.outputs.version }}
+
+  # Visual Studio (MSVC) through the plain release preset, warnings as
+  # errors, with the fast tests. Not packaged: the Windows builds users get
+  # are the MinGW-w64 ones above.
+  msvc:
+    name: Windows x64 MSVC build and tests
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up vcpkg at the manifest baseline
+        run: |
+          baseline=$(python -c "import json;print(json.load(open('vcpkg.json'))['builtin-baseline'])")
+          git clone --quiet https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout --quiet "$baseline"
+          cmd //c "$(cygpath -w "$VCPKG_ROOT/bootstrap-vcpkg.bat")" -disableMetrics
+          mkdir -p "${{ github.workspace }}/vcpkg-cache"
+
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-cache
+          key: vcpkg-msvc-x64-${{ hashFiles('vcpkg.json', 'cmake/triplets/**') }}
+          restore-keys: vcpkg-msvc-x64-
+
+      # The developer shell's environment (cl, link, rc, Ninja), from the
+      # newest Visual Studio on the runner, for the steps that follow.
+      - name: Set up the Visual Studio developer environment
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { Write-Error "no Visual Studio with the x64 C++ tools"; exit 1 }
+          Write-Host "Visual Studio: $vs"
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
+          }
+
+      - name: Configure
+        run: cmake --preset release -DEM34XX_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Test
+        run: ctest --preset release -LE slow --output-on-failure
 
   macos:
     name: macOS universal build and tests

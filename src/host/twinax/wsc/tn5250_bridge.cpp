@@ -96,6 +96,7 @@ void DisplayStationPort::screen_snapshot(ScreenState& out) const { adapter_->scr
 bool DisplayStationPort::take_alarm() { return adapter_->take_alarm(); }
 
 void DisplayStationPort::operator_action(const OperatorAction& action) { adapter_->operator_action(action); }
+void DisplayStationPort::pointer_action(const PointerAction& action) { adapter_->pointer_action(action); }
 
 PasteFeedback DisplayStationPort::paste_feedback() const {
     PasteFeedback f = adapter_->paste_feedback();
@@ -423,7 +424,10 @@ void PrinterStationPort::print_error(uint8_t byte2) {
         buffer_.clear();
         return;
     }
-    if (discarding_ || reject_next_) {   // this file is answered already
+    // This file is answered already: its rest is being dropped, its reject
+    // waits for a record, or the reject went out and print complete has not
+    // come yet (a held end is only released by a reject or by completion).
+    if (discarding_ || reject_next_ || (job_printing_ && !held_)) {
         given_ += in_flight_;
         in_flight_ = 0;
         LOG_INFO("wsc", "station %u: Cancel on the printer, its spooled file already ended", station_.address);

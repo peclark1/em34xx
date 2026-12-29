@@ -156,6 +156,11 @@ and `20030-20031` (observed). The new registers (observed accesses,
 
 `20006` (written `FF` on the 3477) is not written by the surviving code.
 
+The alarm latch `20010` is used as on the 3477 (observed: the 3487 image
+writes bit 7 with setting `1B` early in POST and clears it later, the same
+values as the 3477), so its alarm and clicks drive the machine's sound as
+the 3477's do (sound.md).
+
 ## Display controller (`20100`)
 
 - Same register block as the 3477 (timing block `00-17`, mode block
@@ -177,12 +182,33 @@ and `20030-20031` (observed). The new registers (observed accesses,
   - `20144-20146` are a **second keyboard-style serial port** with the same
     protocol as `20012-20014`. `20144` is the data byte. `20145` is
     line control: written `02` released, `03` held. Its read bits are
-    bit 0 parity, bit 1 busy, bit 6 byte received, and bit 7, see below.
+    bit 0 parity, bit 1 busy, bit 2 byte received (as on the keyboard
+    port), and bit 7, see below.
     `20146` is written `FF` to clear. The firmware runs a keyboard-type
     exchange on it. It takes the pointing device (see below). The model has
     the port (`src/hw/aux_port.*`) with its wrap path and
-    interrupt, enabled by `20007` bit 1, and no device on it: a byte sent
-    with the line released gets no answer.
+    interrupt, enabled by `20007` bit 1. The jack is empty (a byte sent with
+    the line released gets no answer) unless `--mouse` plugs in a PS/2
+    mouse (see below).
+
+    **Bit 2, not bit 6** (observed with `54g0010.bin`, every read of
+    `20145` during POST and at run time logged with a watchpoint, then the
+    instructions disassembled): the run-time receive handler
+    (`E000:CC2B`) saves the register and tests `04` to decide whether a
+    byte has arrived, then `01` for its parity; `E000:D0B1` tests `02`
+    (busy); every other read tests `80` (bit 7). No read tests `40`. An
+    earlier version of these notes, from the partial `54G0011` dump,
+    recorded bit 6 as "byte received". The likely source: POST's wrap test
+    (`F000:4D2D`, run for `2000:0012` and `2010:0044`) reads `20145` only
+    for its parity bit and then tests a mask of `1 ror cl` at offset `+45`
+    of `0050:0000`. That is RAM at `00545`, the flags the two ports'
+    interrupt handlers set: `80` for the keyboard port, `40` for this one.
+    It is not the register, though the offset is the same. The wrap test
+    passes with bit 2 (observed). With a mouse attached the difference
+    shows (observed, 40 million instructions from power-on): with bit 2
+    the firmware sends 68 bytes and leaves the mouse reporting; with
+    "byte received" moved to bit 6 it sends 31081, ending with `FE`
+    (resend), and never sets the mouse up.
 
 ### `20145` bit 7: interrupt layout
 
@@ -473,7 +499,170 @@ their extension byte, and a non-display cell has attribute bit 5 set
   (documented for the 3489). The checksummed block at `469E0` (length word,
   data, sum `619A`) is the 3486's patch area (observed: the patch code
   validates it, refills it from the `60000` option ROM or a default record,
-  and applies it; see "Where the missing half comes from").
+  and applies it; see "Where the missing half comes from" and "ROS patches
+  and the Twinax download" below).
+
+## ROS patches and the Twinax download
+
+Static analysis of `54g0010` (the 3487's image); addresses are segment:offset
+in that image. Everything here is **observed** in the code unless marked
+otherwise; none of it has been exercised in the model yet.
+
+### The patch area at `469E0`
+
+- Layout: a length word (bytes that follow, at most `6000`), a header of
+  `22h` bytes (offset `+2` the patch level, `+4` a 32-character EBCDIC
+  description), a record count at `+24`, the records from `+25`, and a
+  trailing check word that makes the word sum of the whole block `619A`.
+- Services (installed by D000's list): **6** = seal (F000:DA12, recompute
+  the check word), **49h** = validate (F000:DA36: length 0 or over `6000`,
+  or a bad sum, replaces the block with a built-in empty record, "NO PATCH
+  DATA AVAILABLE", and seals it). A000:AD50 walks the record chain and
+  checks it ends exactly at the length.
+- A record: size word, patch number, firmware-level byte, disabled flag
+  (must be 0 to apply), a reserved byte, a count of sub-records. Sub-record
+  type 0 copies a range from any far address into RAM, rewrites service-table
+  entries, then pokes bytes into the copy; type 1 rewrites service-table
+  entries and pokes bytes at absolute far addresses. A record applies only
+  when its level byte equals the ROM's level (the byte at F000:FFA1, `00` in
+  `54g0010`), plus `80h` when a full feature ROM is fitted (below).
+- When (D000:1346, in system start-up, before the per-tube service list):
+  install the base service table, validate the patch area, then, if strap
+  bit 6 says the `60000` ROM is present and it carries `3487` at `6000:0000`
+  and sums to `619A`: type `00` at `6000:0002` is a patch carrier (records
+  indexed at `6000:0080` by ROM level; one is copied into the patch area only
+  if its patch level is higher than the installed one), type `01` is a
+  feature ROM that installs its own service list and sets bit 4 of state
+  byte `0503`. Then every enabled matching record is applied (F000:DAE0).
+  Patches therefore take effect at the next power-on, not when written.
+
+### Writing it over the cable
+
+The 3487 accepts the patch area from the controller (observed in the code;
+the exact frame sequence is a **hypothesis** until it is run):
+
+- Command `09` (not in the 1989 PAI's list) takes a function byte (`00` to
+  `0D`, dispatched through E000:6BFE). Function `09` sets the station's
+  transfer mode `[138A]` to 1-5; mode 1 is set at power-on (E000:2620).
+  Function `08` returns 16 status bytes (`[138B]`); function `0A` sets a
+  download ID `[13A3]` for mode 2.
+- **Write Data to device 101** (command byte `BE`) arms the receiver
+  (service 4Fh, D000:FA1C) to put the following data in the station's
+  1 KiB staging buffer `[1580]`, then hands each block to the mode's handler
+  (service 51h, D000:FBB7, from the Twinax interrupt handlers at E000:1786
+  and E000:1899 for the two stations).
+- Mode 1 (D000:F7B2): the first block's first word is the total length
+  (at most `5FFE`; a lone zero word erases the patch area to the empty
+  record); blocks are appended at `469E:0002` until the length is reached,
+  then the block is sealed, the record chain checked (wiped on failure) and
+  a completion code recorded: 1 = complete, 2 = overflow, 3 = bad length
+  (service 4Ch).
+- Read Info variant (E000:5216, device 101): replies with the ROM level and
+  the installed patch level, so a controller can decide whether to send a
+  newer patch.
+- Mode 2 uses the same scheme for an 8 KiB checksummed buffer per station
+  (`3F080` and `41082`), consumed by B000:0BB8 when its ID matches `[13A3]`.
+  What it holds is not known (**hypothesis**: the downloadable table behind
+  Setup's "Program Download ID" option). Modes 4 and 5 are not yet traced.
+
+This is a device-command (link-level) function: the controller has to
+generate it. The 5250 data stream that TN5250 carries (RFC 1205/2877, FR
+ch. 15) has no order that reaches it, so an IBM i host on TN5250 cannot send
+a patch through the bridge. Which IBM controllers used it, and where they
+took patch files from, is undocumented here.
+
+### Writing a patch image
+
+The format as the 3487's code reads it (observed in F000:DA12-DBC3,
+A000:AD52 and D000:F7B2; not yet run). All words little-endian.
+
+```
++0      word   L       bytes that follow, header and records (0x23 + sum of record sizes)
++2      byte           patch level (compared only when a newer patch may replace this one)
++3      byte           0
++4      32 bytes       description, EBCDIC, blank-padded (shown by the PATCH panel)
++24     byte   N       number of records
++25     N records
++2+2*ceil(L/2)  word   check: 619A minus the word sum of everything after the length word
+```
+
+A record (`2 + size` bytes):
+
+```
+word  size      bytes after this word
+byte  number    patch number; records are kept in ascending order, numbers unique
+byte  level     must equal the ROM level byte at F000:FFA1 (00 in 54g0010),
+                + 80h when a type 01 feature ROM is fitted at 60000
+byte  disabled  0 = apply
+byte  0
+byte  M         number of sub-records
+M sub-records
+```
+
+Sub-records:
+
+- **Type 0** (copy, hook, fix up): `00`, destination offset and segment,
+  length, source offset and segment (copy `length` bytes from any address
+  into RAM); a hook list; then a fix-up list (count byte, then per entry
+  offset word, length word and the bytes), written in the **destination
+  segment** at that offset.
+- **Type 1** (hook, poke): `01`; a hook list; a poke list (count byte, then
+  per entry offset word, segment word, length word, bytes) written
+  anywhere.
+- Hook list: count byte, then per entry a service number (word) and a far
+  pointer; it stores that pointer in entry *n* of the service table
+  (`3800:2F7C + 4n`). A count of 0 is allowed.
+
+Limits and traps (observed):
+
+- At boot the area is accepted with 1 <= L <= `6000`; over the cable
+  L <= `5FFE`. With the 23h-byte header that leaves at most 24,539 bytes of
+  records. The area then ends by `4C9E4`.
+- Counts are bytes: at most 255 records, 255 sub-records each, 255 hooks or
+  pokes a list. A type 1 poke count of **0** is a fault: the loop runs 65,536
+  times. A type other than 0 or 1 is not skipped and leaves the parser
+  misaligned. Only the download path checks the chain of record sizes;
+  nothing checks the inside of a record.
+- Records apply once per power-on, in order, after the base service list
+  and the `60000` ROM and **before** the per-tube list (service 5), which
+  then rewrites services `17D`-`188`. A hook on those has to hook service 5
+  too and apply itself again after the original. No other code that
+  rewrites the table was found.
+- Writing into the patch area at run time breaks its check word, and the
+  next start-up then replaces it with the empty record. So code may run
+  from the area, and data in it must stay read-only (or be re-sealed with
+  service 6). The original pointer of a hooked service is fixed for the
+  ROM level the record is locked to, so it can be written into the patch
+  itself.
+- A record that crashes the terminal at start-up does so on every start,
+  because the area survives. In the model, edit or delete the `--nvram`
+  image: on the 3486 family it is RAM from address 0, so the area is at
+  file offset `469E0`.
+
+What a record can and cannot do:
+
+- It can replace any of the services called through the table (791 in the
+  base list): the Twinax device-command handlers (dispatched by service
+  number from tables in E000; the normal table sends unused codes `0E`,
+  `10`, `1B` and `1F` to service `34E`, so a hook there can add commands),
+  keyboard, screen, printer port, setup and VPD replies. It can poke any
+  RAM, the interrupt vectors included, but start-up code that runs later
+  may set those again (**hypothesis**: not checked vector by vector).
+- It cannot change the ROM, calls and jumps inside a module that do not go
+  through the table, or anything that runs before D000:1346 (reset, the ROM
+  checksum, early POST, strap decoding). It does nothing until the next
+  power-on. It applies only to the ROM level it names, and real hardware
+  keeps it only if `469E0` is battery-backed (**hypothesis**: required for a
+  cable download to be useful, since the records are only applied at
+  start-up).
+- There is no signature, only the sum: whatever drives the cable can install
+  code.
+
+The test-mode menu's **PATCH** panel (module at D000:E800) shows the
+installed description and level and can add a record (only if its level is
+newer), delete, enable or disable records, re-sealing the area each time.
+It stages records in the two stations' receive buffers; where the staged
+record comes from on that path is not traced.
 
 ## Where the missing half comes from
 
@@ -658,6 +847,124 @@ Consequences for the emulator:
 - the TN5250 engine currently parses and skips Write Data Structured
   Field; the enhanced interface needs it implemented, and the Query Reply
   must only claim it for a terminal that supports it.
+
+### The mouse in emulation (experimental, `--mouse`)
+
+**Experimental.** The mouse is off unless `--mouse` is given (`em34xx`) or
+a connection profile plugs it in (the Qt, Win32 and Cocoa front ends'
+Connection Settings, `pointing_device = "mouse"`). What works: the firmware finds the mouse,
+sets it up and moves its pointer, and the controller acts on its button
+events (below). The Qt, Win32 and Cocoa front ends forward the host's
+mouse absolutely, the SDL front end relatively. The option is there for
+bring-up work and may change.
+
+Only the 3486 and 3487 take the mouse (`ModelInfo::pointing_devices`).
+`--mouse` with any other model is an invalid configuration: the terminal
+does not start, and a running one is not switched to that model
+(decision, project owner). The 3477 and 3472 show no pointing-device port
+(docs/models.md has no such port for them; the 3477 refuses the Read Info
+`0B C0` that reports one, observed); the 3483's firmware has a channel set
+up as one (docs/bringup-3483.md), but the 3270 terminals stay without a
+mouse for now.
+
+A standard three-button PS/2 mouse model (`src/input/ps2_mouse.*`) on the
+second port makes the firmware's pointer work (observed, 3487 mono, on
+line with `--twinax-host wsc`). All three buttons reach the firmware: it
+handles the middle one too (a middle press is Reset when the controller
+leaves the buttons to the terminal, and the button-event record has a slot
+for it; `docs/twinax-bridge.md`, "Pointing device"), as the 5494 Functions
+Reference's three-button model expects (FR 17-3). A two-button PS/2 mouse
+is the same device that never sets the middle bit. Whether IBM's own mouse
+for these terminals had a middle button is not known.
+
+- At power-on the firmware reads the mouse's `AA 00`, asks for its ID
+  (`F2`, seven times) and status (`E9`), resets it (`FF`), then sends
+  `E8 00`, `E6` three times and `E9` (a model query), `EA`, `F3 28` (40
+  reports a second), `E8 03` and `F4` (enable). After that it sends `F4`
+  about every tenth of a second (hypothesis: a presence check, like `EE` to
+  the keyboard).
+- The port behaves like the keyboard port: bit 2 of `20145` is "byte
+  received", the end of a transmission interrupts, and the firmware
+  discards that interrupt.
+- The firmware starts its reset by holding the line while an earlier byte
+  (`00`, from a state variable that is still zero) is on its way, and then
+  reads "not busy". The model drops a byte when the line is held during its
+  transmission (hypothesis). Without that the `00` reached the mouse, the
+  mouse answered `FE` and the firmware gave up on the pointer.
+- The first movement only wakes the screen. After that the firmware keeps a
+  position in pixels and cells (starting at the top left, clamped to the
+  screen) and draws the pointer itself in display memory, at the cell under
+  it; no display register is involved. In the emulator it shows as a solid
+  block; what a real tube shows there is not known.
+- The position is kept in counts from the top left: **6 counts a column and
+  9 a row**, clamped at **474 and 207**, the first count of column 79 and of
+  row 23, so the status row is out of reach (observed, 80x24 with a status
+  row: pushed to the top left, moved by a known number of counts, clicked
+  under `--twinax-host wsc`, cursor read with `dev display`; column 0 for
+  0-5 counts, 1 for 6-11, and so on; past the edge and one count back gives
+  column 78). Not checked: 132 columns or 27 rows (the follower below
+  assumes the same counts per cell there, a hypothesis).
+- The model reports as a real mouse in stream mode does: at most once per
+  sample period (the rate the firmware sets, 40 a second), with the
+  movement since the last report. Before, every host event became a packet
+  at once, a fast movement piled up to 16 of them in front of the firmware,
+  and the pointer trailed the host's. One deviation [design]: a second
+  button change before the next report sends the first one at once, so a
+  click shorter than a period is not lost.
+- **Absolute pointing** (`PointerSink::pointer_at`, `src/input/
+  pointer_follow.*`): the front end says where over the picture the host's
+  pointer is, and the host side works out the movement that puts the
+  terminal's pointer in that cell, from its estimate of where that
+  pointer is. The terminal still sees only PS/2 movement.
+  - The firmware always draws its pointer: it stays after a pause and
+    after a keystroke (observed). While the host's pointer is away from
+    the picture the terminal's is **parked** in the bottom right cell of
+    the main window [design], pushed past that clamp so its position is
+    known exactly. Parked on the text cursor instead, the two cancel out
+    (observed: a block cursor and the pointer on the same blank cell show
+    nothing), so that was dropped.
+  - Coming back is one movement from the parking cell, with nothing drawn
+    on the way. The pointer is homed past the top left clamp only when its
+    position is not known: after a relative movement, a reset of the mouse
+    or another screen size.
+  - Right after power-on the pointer's position is not valid: a click
+    reports a cell off the screen (row 53, column 42, observed) until a
+    movement into a clamp sets it. Movement sent as soon as the firmware
+    enables reporting is not taken (observed: three packets then left it
+    there); once the station is on line it is. So the first park waits
+    until reporting has been on for 2 s [design], and so does following
+    the host's pointer: one already over the screen during power-on is
+    only remembered, and the pointer is homed and moved to it once that
+    time is up, and again after the firmware resets the mouse. Sent
+    straight away, that movement was lost but counted in the estimate, so
+    the pointer stayed off the host's until it left the screen and was
+    parked (observed: em34xx.app, and `mouse at` during boot headless).
+  - The firmware sends `F4` again about ten times a second. The model
+    clears its movement counters only on the `F4` that turns reporting on,
+    not on these [design]: clearing them cut a park short.
+  - A park or a homing goes out a packet per sample, like any movement,
+    but is not merged with the movement after it.
+  - Checked against the firmware with `mouse at` and `mouse leave`: every
+    cell tried (corners, middle, last column and row) is hit exactly; from
+    power-on the pointer sits in the parking cell; each return reaches its
+    cell in one or two packets; a fast sweep of 150 positions in a second
+    ends on the right cell with nothing queued.
+- What the terminal reports to the controller, and how the built-in
+  controller switches button events on, is in `docs/twinax-bridge.md`,
+  "Pointing device". With `--twinax-host wsc` a left press moves the local
+  screen's cursor to the pointer; with the TN5250 bridge the click is
+  processed as in `docs/tn5250.md`, "Pointing device".
+
+`mouse DX DY [BUTTONS]` in the monitor moves it by counts, `mouse at FX FY
+[BUTTONS]` puts it over a point of the raster (fractions 0-1, as a front
+end does) and `mouse leave` says the host's pointer left the screen.
+The Qt front end (docs/frontend-qt.md, "Mouse") forwards the host's mouse
+absolutely when the profile plugs a mouse in: the terminal's pointer
+follows the host's while it is over the picture, without hiding or
+confining it, and so do em34xxw and the Cocoa app (docs/frontend-win32.md
+and docs/frontend-cocoa.md, "Mouse"; not yet tried on Windows or macOS). The
+SDL front end still forwards relative movement (the two pointers drift
+apart).
 
 ## Checklist for the complete dump
 

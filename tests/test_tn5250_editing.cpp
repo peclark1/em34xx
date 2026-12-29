@@ -333,3 +333,13 @@ TEST_CASE("tn5250 editing: device return marks the whole screen dirty") {
     CHECK(r.right == 79);
     CHECK(h.e.generation() > g);
 }
+
+TEST_CASE("tn5250 editing: Test Request sends a header-only TRQ record, locked or not") {
+    Host h;
+    h.write({0x04, 0x40});               // keyboard stays locked
+    CHECK(h.e.key_function(Key::TestRequest) == KeyResult::Accepted);
+    const Record r = h.take();
+    CHECK(r.flags == kFlagTrq);
+    CHECK(r.opcode == kOpNoOp);
+    CHECK(r.data.empty());
+}

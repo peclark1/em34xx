@@ -13,10 +13,11 @@ Sources: `src/main_win32.cpp`, `src/frontend/win32/`:
 | --- | --- |
 | `win32_frontend.*` | launch (user folder, settings, first-start ROM check, command line), the main window, picture, keyboard, profiles and connections, the TLS trust queue |
 | `win32_dialogs.*` | ROM images, Settings, profile manager and editor, TLS Settings, Printer Settings, the trust prompt, the invalid-certificate prompt, Keymap, About, file association |
+| `win32_dark.*` | dark mode: the app mode, the colours, the title bar, the pop-up menus, the dialog boxes |
 | `win32_util.*` | UTF-8/UTF-16, DPI helpers (newer APIs loaded at run time), scan code -> HID table, message boxes, the open-file dialog, the exception guard for window and dialog procedures |
 | `res/notices.txt` | third-party licence notices, embedded as RCDATA and shown in Help > About (no separate notices file ships) |
 | `version.h.in` | generated `em34xxw_version.h`: version (from `project(VERSION)`) and project page (`EM34XX_HOMEPAGE_URL`, empty = "to be announced") for VERSIONINFO and About |
-| `em34xxw.rc`, `resource.h` | menu, accelerators, dialog templates (`DIALOGEX`), string table, icons, toolbar bitmaps, version information, manifest; compiled by windres |
+| `em34xxw.rc`, `resource.h` | menu, accelerators, dialog templates (`DIALOGEX`), string table, icons, toolbar bitmaps, version information, manifest; compiled by windres (MinGW) or rc.exe (MSVC), so a quote inside a string is written `""`, which both accept |
 | `em34xxw.manifest` | Common Controls 6 (visual styles), DPI awareness, `supportedOS`, `asInvoker` |
 | `res/` | icons and toolbar strips, drawn by `tools/gen_win32_assets.py` (original artwork); the application icon is a 3477 behind its 122-key keyboard as Windows 9x pixel art (black outline, short palette, no anti-aliasing), drawn per size (16 to 64 px; from 64 px the keyboard is drawn key by key) after photographs of the terminal, with a 256 px entry (the 64 px drawing four times over) for Explorer's large views |
 
@@ -156,6 +157,8 @@ profile = ""
 min_version = "1.2"      # default minimum for profiles that set none
 [display]
 burn_in = "slow"         # View > Burn-in: off, slow, fast or hyper
+[sound]
+enabled = true           # Settings > Sound: the terminal's alarm and clicker play
 [window]
 zoom = 1.0               # View > Zoom: 1.0, 1.5 or 2.0
 x = 0                    # last placement (restored at start)
@@ -192,20 +195,27 @@ TOML, read and written by `config/profile.*`. A profile never contains a
 password.
 
 ```toml
-format = 3
+format = 3                      # 4 when a session names a protocol other
+                                # than the line's default, 5 when sessions
+                                # check certificates differently (below)
 model = "3477-FG"               # terminal type: a model's variant (docs/models.md)
+pointing_device = "mouse"       # optional: a mouse on a 3486/3487's port ("Mouse")
 
 [display]
 phosphor = "green"              # CRT type of a monochrome variant
 crt = true                      # scan-line rendering
 
-[tls]                           # for the sessions with tls = true
+[tls]                           # for the sessions with tls = true that
+                                # do not name their own settings
 verify = "fingerprint"          # "system" (verify normally), "none" (accept
                                 # all certificates) or "fingerprint"
 cert_sha256 = "93:71:D2:...:31:95"   # with "fingerprint"
 min_version = "1.2"             # optional; absent = the settings' default
 
 [[session]]                     # session 1: Twinax station 0 (required)
+protocol = "tn5250"             # optional: how it reaches its host, an
+                                # attachment id; absent = the line's
+                                # default, "tn5250" or "tn3270"
 host = "pub400.com"
 port = 992
 tls = true                      # each session with or without TLS
@@ -215,8 +225,12 @@ device_name = "QPADEV0001"      # optional DEVNAME
 host = "other.example"          # on, one per session of the terminal
 port = 992
 tls = true
-cert_sha256 = "AB:CD:..."       # optional: this session's trusted
-                                # certificate when it is another system
+cert_sha256 = "AB:CD:..."       # optional: accept only this certificate
+                                # for this session
+tls_verify = "fingerprint"      # optional: this session's own check, as
+                                # tls.verify; cert_sha256 then goes with it
+tls_min_version = "1.2"         # optional, with tls_verify; "" = the
+                                # settings' default
 ```
 
 Session N is the Nth `[[session]]` and Twinax station N - 1. An unused
@@ -228,15 +242,34 @@ on the 3486/3487, five on the 3489. A used session past them is an error
 can be a display or the printer is one or the other is the terminal's own
 setup; the profile does not say (`auto` stations, docs/twinax-bridge.md).
 
-A profile becomes the bridge configuration through
-`profile_connect_config()`: the TN5250 bridge on the line, one station
-per used session, `[tn5250]` from session 1 and the TLS settings, and for
+The TLS settings (certificate check, pinned certificate, minimum version)
+belong to each session. `[tls]` holds those of the first session with TLS;
+the others name theirs only where they differ. A different certificate alone
+is `cert_sha256`, which every version knows. Any other difference is written
+with `tls_verify` as format 5, which an older em34xx refuses: it would
+connect that session with `[tls]`'s check. In an older file `[tls]` applies
+to every TLS session, as it did. A session without TLS starts from the
+defaults when TLS is turned on.
+
+Every used session has the same `protocol`, one of the kinds
+`profile_attachments()` offers for the terminal's line (docs/architecture.md,
+"Attachments"). A kind that carries the whole cable (`twx1`) is session 1's
+alone: no other session may be used, its `tls` is false, and session 1's
+host and port are the controller's ("TWX1 carries the whole cable over
+session 1's connection: clear session 2"). A profile written before there
+were protocols has none and connects as before.
+
+A profile becomes the connection configuration through
+`profile_connect_config()`. With `twx1`, the attachment and the
+controller's host and port; with the default, the TN5250 bridge on the line, one station
+per used session, `[tn5250]` from session 1 and its TLS settings, and for
 each further session a station with its own `host`/`port` when it differs,
-its own `tls` on or off and its own `tls_cert_sha256` (`StationConfig`
+its own `tls` on or off, `tls_verify`, `tls_cert_sha256` and TLS versions
+(`StationConfig`
 overrides, also accepted in `[[twinax.station]]` of the TOML
 configuration; `tls = false` there also drops `[tn5250]`'s pinned
-certificate and CA file for that station). With session 1 plain and
-another session on TLS, a fingerprint pin goes to that session's station.
+certificate and CA file for that station, and a station's `tls_verify` its
+pinned certificate).
 
 Format 1 (em34xx 0.1) had one `tls.enabled` for both sessions and no
 `[display]`; such files still load (each session takes `tls.enabled`, the
@@ -273,10 +306,11 @@ startup profile only open files in `profiles\` and do not ask.
 | Edit | Copy (Ctrl+Shift+C) | | copy selection, or the full main display if none |
 | Edit | Paste (Ctrl+Shift+V) | | type clipboard text at the terminal cursor |
 | Edit | Copy Screen | | copy the full main display |
+| Edit | Copy Screen as Image | | the picture as drawn, as a bitmap (`CF_DIB`): status row and cursor included, at the window's size, with the CRT rendering if it is on, without the selection's highlight. Also in the screen's context menu |
 | Edit | Select All (Ctrl+Shift+A) | | select all main display cells |
 | Edit | Connection Settings... (Ctrl+Shift+E) | | the running profile in the editor (OK, Cancel). A change marks the profile modified (`*`; saved with Save, asked about on exit or when another profile is opened) and applies at once: the CRT type and scan lines as in "Applying a profile's terminal settings", connection changes (hosts, ports, devices, TLS) by reconnecting with the terminal running. Without a profile it is New Connection |
 | Edit | Keymap... | yes | the keymap editor |
-| Edit | Settings... | yes | startup profile, default TLS minimum, screen burn-in, ROM images, file association |
+| Edit | Settings... | yes | startup profile, default TLS minimum, screen burn-in, the terminal's sound, ROM images, file association |
 | View | Zoom > 1x / 1.5x / 2x, Zoom In, Zoom Out | | radio items, and the next level up or down; the picture area becomes the presented frame times the zoom times the DPI scale (shrunk to the work area if it does not fit); manual resizing stays possible and choosing a zoom snaps back. Saved in settings.toml |
 | View | Output Tray... (Ctrl+Shift+T) | | the Output Tray window (below) |
 | View | Burn-in > Off / Slow / Fast / Hyper, Replace CRT... | | screen burn-in (docs/burn-in.md): radio items for the speed, saved in settings.toml; Replace CRT asks, then starts a new tube |
@@ -358,21 +392,35 @@ The editor has the terminal type (a combo box filled from
 drawn grey and reads "IBM 3477 (ROM images needed)", and choosing it names
 the missing files and offers to import them, going back to the previous
 choice when they are still missing), one tab per session of the terminal
-(Session 1 ... Session N; host, port, optional device name and **Use
-TLS**, which also swaps the session's conventional port, 23 and 992; every
+(Session 1 ... Session N; host, port, optional device name and
+**Use TLS**, which also swaps the session's conventional port, 23 and 992; every
 session but the first may stay empty; choosing another terminal type
 changes the tabs, and a used session past the terminal's keeps its tab so
 that it can be cleared), the
-CRT type and scan lines, **Printer Settings...** in its own Printing group
-for the selected session when it can be the printer (the listing paper and
+CRT type and scan lines. Each session tab has its own **TLS Settings...**,
+enabled while its **Use TLS** is ticked, and **Printer Settings...**,
+enabled when the session can be the printer (the listing paper and
 the host fonts, docs/output-tray.md "Fonts"; the LaserJet faces' rows are
-hidden on a unit without a LaserJet and the dialog shrinks), and **TLS
-Settings...** in the TLS group for the sessions that use TLS:
+hidden on a unit without a LaserJet and the dialog shrinks).
+
+**Protocol** stands above the session tabs, since the whole terminal has one.
+It lists the attachment kinds for the terminal's line
+(`profile_attachments()`: TN5250 and TWX1 on a 5250, TN3270 on a 3270), the
+line's default first. The fields are the ones the kind uses. TWX1 carries
+the whole cable, so it has no session tabs: one host and port, and one set
+of printer settings. A terminal type of the other line puts the profile
+back on that line's default.
+
+Validated by hand by the maintainer on Windows 11 (2026-12-28, MinGW x64
+build): the layout with TN5250 and TWX1, and a TWX1 profile made in the
+editor. Two TLS sessions with different settings were not tried against hosts.
+
+The TLS Settings choices, for the one session:
 
 - *Verify normally*: the Windows certificate store and the host name.
 - *Accept all certificates* (insecure).
 - *Accept only the certificate with this SHA-256 hash*, with **Fetch**:
-  it connects to the first TLS session's host and port on a worker thread
+  it connects to the session's host and port on a worker thread
   (`tls_fetch_certificate()`), shows subject, issuer, validity, the
   fingerprint, whether it verifies, a `NOT VALID:` line per validity error
   (expired, not yet valid, revoked) and the revocation status, and fills in
@@ -396,8 +444,8 @@ from/until, SHA-256), and three answers:
 - **Connect**: this connection only; the profile is unchanged. Reconnects
   of the same connection do not ask again; a new Connect does.
 - **Trust Permanently**: the fingerprint goes into the profile
-  (`profile_trust_certificate()`: fingerprint mode for session 1, or that
-  session's own `cert_sha256` when it is another host). A saved profile
+  (`profile_trust_certificate()`: fingerprint mode for that session and
+  the other TLS sessions on the same host and port). A saved profile
   is saved at once; an untitled one keeps it in memory and is marked `*`.
 
 The prompt never opens over another dialog or message box: while one is up
@@ -478,18 +526,38 @@ limitations.
 
 ## Keymap editor
 
-Edit > Keymap shows the global keymap's entries (PC key, modifiers,
-terminal key, keyboard type, options) from `keymap.toml`, or the PCOMM
-default (`pcomm_keymap_file()`, the same rules as
-`keymaps/pcomm-like.toml`). Add/Edit open the mapping dialog: click the
-capture box and press the key with its modifiers, or pick the key from the
-list; the terminal key is a name from `terminal_function_names()` (or
-`0x5A`, `none`, `positional`); keyboard type and tap are optional. Remove
-and **Reset to Default (PCOMM)**. **Use tn5250 Layout** replaces the
-entries with the built-in `tn5250` map (docs/keyboard.md), after a
-question. The line under the list says what unlisted keys do for the
-file's base (`keymap_base_text()`). OK writes `keymap.toml`
-(`keymap_file_to_toml()`) and applies it at once (`Machine::set_keymap()`).
+Edit > Keymap shows the global keymap from `keymap.toml`: a **Layout**
+choice and, under it, **your changes**. The layout is the file's `base`,
+one of the built-in keymaps (`keymap_layout_choices()`: IBM Personal
+Communications, its Mac keyboard version, Unicomp PC/5250, tn5250,
+Positional; docs/keyboard.md); the line under it says what that layout does
+(`keymap_base_text()`). Without `keymap.toml` the layout is IBM Personal
+Communications with no changes. The list holds only the file's own rules,
+which take precedence over the layout's: changing the layout keeps them.
+Add/Edit open the mapping dialog: click the capture box and press the key
+with its modifiers, or pick the key from the list; the terminal key is a
+name from `terminal_function_names()` (or `0x5A`, `none`, `positional`);
+keyboard type and tap are optional. Remove, and **Restore Defaults** (IBM
+Personal Communications, no changes; after a question). OK writes
+`keymap.toml` (`keymap_file_to_toml()`) and applies it at once
+(`Machine::set_keymap()`).
+
+A `keymap.toml` that spells out a built-in keymap in full, as the editor
+wrote it before layouts (base `positional` and every rule of the map,
+perhaps with some edited, added or removed), is shown as that layout plus
+the rules that differ from it (`simplify_keymap_file()`). It is converted
+only where every key does the same as before, and only if fewer rules are
+left; OK writes it in the short form.
+
+Observed (2026-12-18, Windows 11 IoT in a VM, x64 MinGW release build, a
+separate `EM34XX_USER_DIR`): a full PCOMM copy as the earlier editor wrote it
+opens as IBM Personal Communications with no changes, and Cancel leaves the
+file as it was; a copy with one rule edited, one removed and one added opens
+as PCOMM with those three changes (the removed key as `positional`);
+choosing Unicomp PC/5250 keeps them and changes the line under the layout,
+and OK writes `base = "unicomp"` and the three rules; reopened, the editor
+shows them as saved; Restore Defaults asks, then shows PCOMM with no
+changes, and OK writes `base = "pcomm"` alone.
 
 ## DPI
 
@@ -500,6 +568,93 @@ automatically). The toolbar strip is picked by DPI (16 px below 120 dpi,
 24 px below 168, else 32 px), the bars get a font for the DPI, zoom sizes
 are multiplied by DPI/96, and `WM_DPICHANGED` applies the suggested
 rectangle and rebuilds the toolbar images.
+
+## Dark mode
+
+em34xxw follows Windows' app mode (Settings > Personalization > Colors,
+"Choose your default app mode"; the `AppsUseLightTheme` value under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`),
+at start and when it changes (`WM_SETTINGCHANGE` "ImmersiveColorSet",
+`WM_THEMECHANGED`, `WM_SYSCOLORCHANGE`). The helpers, the colours and
+the dialogs' part are in `win32_dark.*`. Dark, with documented calls:
+
+- the title bar dark (`DwmSetWindowAttribute`,
+  `DWMWA_USE_IMMERSIVE_DARK_MODE`, 20 from Windows 10 20H1; looked up at
+  run time; on 1903 to 1909, which refuse 20, the same switch is the
+  undocumented attribute 19);
+- the toolbar on the bars' dark grey, its hot and pressed buttons and its
+  text custom-drawn (`NM_CUSTOMDRAW`: the background filled at
+  `CDDS_PREERASE` and `CDDS_PREPAINT`, the items with
+  `TBCDRF_USECDCOLORS`), and the dark glyph strips
+  (`res/toolbar<n>-dark.bmp`: light outlines; tools/gen_win32_assets.py
+  `for_dark`). The main window clips its children (`WS_CLIPCHILDREN`), so
+  its own `WM_ERASEBKGND` never paints under the bar: the toolbar's
+  background has to be filled in the toolbar's own drawing;
+- the status bar painted whole by em34xxw (a subclass, `SetWindowSubclass`,
+  takes `WM_PAINT` and `WM_ERASEBKGND` while dark): the dark background,
+  the parts' texts in a light colour, the dividers after the profile name
+  and the printout note, the dark lock glyphs (`res/status<n>-dark.bmp`;
+  the orbs are the same drawings) and a size grip of dots. The control
+  stays themed and keeps its texts (a screen reader finds them, light or
+  dark) and its size grip's hit test. Neither kind of status bar can be
+  made dark by its own means: a themed one ignores `SB_SETBKCOLOR`, and an
+  unthemed one draws its size grip on a light square;
+- the toolbar without its etched top line (`CCS_NODIVIDER`), which would
+  draw light; and on a switch while shown, a frame change so the caption
+  is drawn again.
+
+Windows documents no dark mode for menus and dialog boxes. em34xxw makes
+them dark as Windows' own programs and other Win32 programs (Notepad++
+among them) do, with undocumented means, each looked up or used only
+where it exists, so that a Windows without it is left as it was:
+
+- the pop-up menus (the menu bar's and context menus): `uxtheme.dll`
+  ordinals 135 (`SetPreferredAppMode`, ForceDark or Default) and 136
+  (`FlushMenuThemes`), looked up only from Windows 10 1903 (build 18362):
+  on 1809, 135 is `AllowDarkModeForApp`, and before it the ordinals may be
+  other functions;
+- the menu bar drawn by the main window: `WM_UAHDRAWMENU` (0x91, the bar's
+  background) and `WM_UAHDRAWMENUITEM` (0x92, an item: its text with the
+  theme's menu font, `DrawThemeTextEx`), which `DefWindowProc` sends
+  before drawing the bar itself; and the light line Windows draws under
+  the bar, outside both bar and client area, painted over after
+  `WM_NCPAINT` and `WM_NCACTIVATE`;
+- every dialog box (all of them run through `guarded_dialog`, which calls
+  `dark_dialog_before` and `dark_dialog_after` around the dialog's own
+  procedure), and a dialog inside one (the profile editor's session page):
+  the dark title bar; the background and the fields' colours from
+  `WM_CTLCOLOR*`; push buttons, list boxes and list views with the
+  `DarkMode_Explorer` theme, edit and combo boxes with `DarkMode_CFD` (a
+  combo box's drop-down list, a window of the desktop rather than of the
+  dialog, found through `GetComboBoxInfo`, with `DarkMode_Explorer`), a
+  list view's header with `DarkMode_ItemsView` and its text made light
+  through the header's `NM_CUSTOMDRAW`. What those themes leave
+  light is drawn by em34xxw: check boxes, radio buttons and group boxes
+  (subclassed; a themed button draws its text black whatever
+  `WM_CTLCOLORSTATIC` says), the tab control (subclassed; no dark theme
+  has tabs; these and the check boxes drawn in a buffer, `BeginBufferedPaint`,
+  and again only when their state changes), a disabled push button (`NM_CUSTOMDRAW`: the theme dims its
+  text so little that it reads as enabled), the sunken border of a list
+  box or list view (after `WM_NCPAINT`), and the owner-drawn terminal
+  list of the profile editor. A tab's page loses the tab texture
+  (`EnableThemeDialogTexture`) while dark. A dialog follows a switch of
+  the app mode while it is open.
+
+The toolbar's and the status bar's tooltips take the tooltip's dark
+theme (`DarkMode_Explorer`). Message boxes, the system's own dialogs
+(open file, print) and the output tray's preview of the paper stay light. High contrast is
+never dark here: its own colours apply. Its bars take the glyphs drawn
+for dark bars when its face colour (`COLOR_BTNFACE`) is dark (Aquatic,
+Dusk, Night sky), the light ones otherwise (Desert), on any Windows. Before Windows 10 1903 (build
+18362) em34xxw does not read the setting at all. 1607 brought the app mode
+and 1809 the controls' dark themes, but on 1809 ordinal 135 is
+`AllowDarkModeForApp`, which is thought to need undocumented calls per
+window as well before a pop-up menu turns dark (hypothesis, from review;
+not tried, as there is no 1809 test machine). Rather than dark bars and
+dialogs among light menus, em34xxw stays light before 1903, Windows 10
+LTSC 2019 (1809) included (`VerifyVersionInfoW`; the manifest
+declares Windows 10, so the real version is seen), whatever the registry
+holds.
 
 ## File association
 
@@ -577,9 +732,54 @@ non-ASCII user folder. Clipboard: Copy and Paste were tried by hand on
 Windows before paste pacing waited for the controller's acceptance and
 before copy from 3270 sessions; neither of those is tested here.
 
+## Mouse (experimental)
+
+A connection profile can plug a PS/2 mouse into a 3486/3487's
+pointing-device port: Connection Settings, "Enable mouse support"
+(`pointing_device = "mouse"` in the profile; docs/bringup-3486.md).
+Only a terminal type that has the port offers it. Plugging the mouse in or
+out restarts the terminal, as another terminal type does (Connection
+Settings asks first), and its sessions reconnect. A profile that names a
+mouse for a model without the port is refused (`Profile::validate`).
+
+Without the mouse, the host's mouse selects text and the right button opens
+the Copy and Paste menu. With it, the buttons are the
+terminal's: Shift+drag selects text and Shift+right click opens the menu
+(the 5494's own shifted button events, copy and paste, are not
+implemented). The window forwards the host's mouse to
+the terminal's. While the host's pointer is over the picture (the
+raster, not the tube's border or the black around it) the terminal's
+pointer follows it to the cell underneath (`PointerSink::pointer_at`; the
+emulated mouse still sends only relative movement, worked out from where
+the terminal's pointer is). When the host's pointer leaves the picture the
+terminal's is parked in the bottom right cell of the main window, and
+comes straight back from there (docs/bringup-3486.md). Left, right and
+middle are passed on; a press outside the picture is not, a release always
+is. A double click goes on as two presses: the terminal times its own. The
+host's pointer is neither hidden nor confined.
+
+Win32 specifics: positions are client-area pixels mapped through the
+picture's rectangle (`img_rect_`), so window size and DPI scaling follow;
+`TrackMouseEvent` reports leaving the window, and the window captures the
+mouse while a button is down so the release arrives (a lost capture
+releases the buttons). The window class has no `CS_DBLCLKS`.
+
+Not yet tried: any of it on Windows (written on Linux, not compiled there).
+
+## Sound
+
+The terminal's alarm and clicker play on the default audio output
+(WASAPI, or DirectSound or WinMM where it is missing), as the terminal's
+piezo (sound.md); the front end has no sound code of its own. Settings >
+Sound > "Enable sound" turns it off and on at once; it is kept in
+`settings.toml` (`[sound] enabled`) and passed to the Application as
+`--no-sound` at start. Validated by hand by the maintainer on Windows 11
+(x64 MinGW release, 3477 on line to an IBM i): the POST chirp, the alarm,
+the clicker, Setup's alarm and clicker volumes Off to High, and the
+switch.
+
 ## Known gaps
 
-- Sound: no `AudioSink` yet (the alarm is silent).
 - A colour 3486/3487 has its monitor alignment marked done by the model
   (a temporary stand-in, docs/bringup-3486.md); a new unit runs its self
   test twice at the first start. The setup EEPROM is kept per model

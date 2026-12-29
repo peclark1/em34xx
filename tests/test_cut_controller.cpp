@@ -2,10 +2,13 @@
 // The coax CUT controller (host/coax/cut_controller.hpp): key bytes from
 // the terminal's poll responses.
 #include "host/coax/cut_controller.hpp"
+#include "input/set3_keyboard.hpp"
+#include "machine/clipboard_paste.hpp"
 #include "tn3270/engine.hpp"
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <initializer_list>
@@ -273,4 +276,159 @@ TEST_CASE("CUT controller preserves a terminal type override and the monochrome 
     };
     run("", "IBM-3278-4-E");
     run("IBM-3279-4-E", "IBM-3279-4-E");
+}
+
+
+namespace {
+
+class ReadyTransport : public telnet::Transport {
+public:
+    bool connect(const std::string&, uint16_t, std::string&) override { return true; }
+    int recv(uint8_t* buf, size_t len, int) override {
+        const auto n = std::min(len, hello_.size() - received_);
+        if (n == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::copy_n(hello_.data() + received_, n, buf);
+        received_ += n;
+        return int(n);
+    }
+    bool send(const uint8_t*, size_t) override { return true; }
+    void close() override {}
+    std::string describe() const override { return "scripted TN3270"; }
+
+private:
+    const std::vector<uint8_t> hello_{
+        telnet::IAC, telnet::DO, telnet::OPT_TTYPE, telnet::IAC, telnet::SB,
+        telnet::OPT_TTYPE, telnet::TT_SEND, telnet::IAC, telnet::SE,
+        telnet::IAC, telnet::DO, telnet::OPT_BINARY, telnet::IAC, telnet::WILL, telnet::OPT_BINARY,
+        telnet::IAC, telnet::DO, telnet::OPT_EOR, telnet::IAC, telnet::WILL, telnet::OPT_EOR,
+    };
+    size_t received_ = 0;
+};
+
+} // namespace
+
+TEST_CASE("TN3270 block paste confirms coax keys and respects ISPF-style edit fields") {
+    TelnetConfig cfg;
+    cfg.host = "host.example";
+    tn3270::Client* client = nullptr;
+    CutController cut([&](const TelnetConfig& c, int rows, int cols) {
+        auto session = std::make_unique<tn3270::Client>(
+            c, [](std::string&) { return std::make_unique<ReadyTransport>(); }, rows, cols);
+        client = session.get();
+        return session;
+    }, cfg);
+    uint64_t t = 0;
+    REQUIRE(identify(cut, t, 0x0E, 0x79));
+    for (int i = 0; i < 1000 && !cut.paste_feedback().online; ++i) {
+        cut.advance(t += 4'000'000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(cut.paste_feedback().online);
+    REQUIRE(client);
+    auto& engine = client->engine();
+
+    // Model-4 presentation space with separate line-command and source
+    // fields. Place the input past row 24 to exercise alternate geometry.
+    constexpr int row = 27, cols = 80, margin = 8;
+    constexpr int start = row * cols + margin;
+    std::vector<uint8_t> panel{0x7E, 0x02};
+    auto at = [&](int a) {
+        uint8_t hi, lo;
+        tn3270::encode_address(a, hi, lo);
+        panel.insert(panel.end(), {0x11, hi, lo});
+    };
+    for (int r = row; r < row + 4; ++r) {
+        at(r * cols);
+        panel.insert(panel.end(), {0x1D, 0x40});   // line-command field
+        at(r * cols + margin - 1);
+        panel.insert(panel.end(), {0x1D, 0x40});   // source field
+    }
+    at((row + 4) * cols);
+    panel.insert(panel.end(), {0x1D, 0x60});       // protected bottom marker
+    at(start);
+    panel.push_back(0x13);                        // Insert Cursor
+
+    std::vector<std::vector<uint8_t>> out;
+    engine.process(panel, out);
+    REQUIRE(cut.paste_feedback().rows == 43);
+    REQUIRE(cut.paste_feedback().field_start == start);
+
+    Set3Keyboard keyboard(KeyboardType::Terminal122);
+    keyboard.power_on();
+    while (keyboard.has_output()) keyboard.read_output();
+    keyboard.host_write(0xF8);                    // exercise Shift and key breaks
+    REQUIRE(keyboard.read_output() == 0xFA);
+    std::optional<uint8_t> key;
+    const auto position = [&](uint32_t hid) { return keyboard.paste_position(hid); };
+    const auto inject = [&](PasteStroke stroke) {
+        CHECK(stroke.hid != 0x28);                // Return must stay manual
+        CHECK(stroke.hid != 0xE4);                // terminal Enter
+        return keyboard.paste_key(stroke.hid, stroke.shift);
+    };
+    const auto tick = [&](PasteFlow& flow) {
+        if (!key && keyboard.has_output()) key = keyboard.read_output();
+        cut.advance(t += 4'000'000);
+        CoaxMessage msg;
+        if (cut.to_terminal(msg)) {
+            const bool poll = msg.front().bits == CoaxWord::command(0x01).bits;
+            if (poll && key) {
+                cut.from_terminal({CoaxWord{uint16_t(*key << 2 | 2)}});
+                key.reset();
+            } else {
+                cut.from_terminal({CoaxWord::turnaround()});
+            }
+        }
+        flow.advance(t / 1'000'000, cut.paste_feedback(), !key && keyboard.paste_idle(), position, inject);
+    };
+    const auto run = [&](PasteFlow& flow, std::string_view text) {
+        ClipboardPaste queue;
+        REQUIRE(queue.start(text));
+        REQUIRE(flow.start(std::move(queue), t / 1'000'000, cut.paste_feedback()));
+        for (int i = 0; i < 1500 && flow.working(); ++i) tick(flow);
+    };
+
+    SUBCASE("single-line paste keeps timed pacing and field paste is refused") {
+        ClipboardPaste queue;
+        PasteFlow flow;
+        REQUIRE(queue.start(std::string_view("A\tB")));
+        CHECK_FALSE(flow.start(std::move(queue), t / 1'000'000, cut.paste_feedback()));
+        REQUIRE(queue.start(std::string_view("A")));
+        REQUIRE(flow.start(std::move(queue), t / 1'000'000, cut.paste_feedback()));
+        CHECK_FALSE(flow.adaptive());
+    }
+    SUBCASE("preserve indentation and blank rows") {
+        PasteFlow flow;
+        run(flow, "Ab\r\n  C;\n\nD");
+        CHECK(flow.status() == PasteStatus::Complete);
+        CHECK(engine.cell(start).ch == 0xC1);
+        CHECK(engine.cell(start + 1).ch == 0x82);
+        CHECK(engine.cell(start + cols).ch == 0x40);
+        CHECK(engine.cell(start + cols + 1).ch == 0x40);
+        CHECK(engine.cell(start + cols + 2).ch == 0xC3);
+        CHECK(engine.cell(start + cols + 3).ch == 0x5E);
+        CHECK(engine.cell(start + 2 * cols).ch == 0);
+        CHECK(engine.cell(start + 3 * cols).ch == 0xC4);
+        CHECK(engine.cell((row + 1) * cols + 1).ch == 0); // line-command field
+        CHECK_FALSE(engine.keyboard_locked());          // no AID was sent
+    }
+    SUBCASE("stop before a protected row") {
+        PasteFlow flow;
+        run(flow, "A\nB\nC\nD\nE");
+        CHECK(flow.status() == PasteStatus::Failed);
+        CHECK(engine.cell(start + 3 * cols).ch == 0xC4);
+        CHECK(engine.cell(start + 4 * cols).ch == 0);
+        CHECK_FALSE(engine.operator_error());
+    }
+    SUBCASE("stop if the host replaces the edit panel during paste") {
+        ClipboardPaste queue;
+        REQUIRE(queue.start(std::string_view("A\nB")));
+        PasteFlow flow;
+        REQUIRE(flow.start(std::move(queue), t / 1'000'000, cut.paste_feedback()));
+        for (int i = 0; i < 500 && engine.cell(start).ch == 0; ++i) tick(flow);
+        REQUIRE(engine.cell(start).ch == 0xC1);
+        engine.process(panel, out);
+        for (int i = 0; i < 500 && flow.working(); ++i) tick(flow);
+        CHECK(flow.status() == PasteStatus::Failed);
+        CHECK(engine.cell(start + cols).ch == 0);
+    }
 }

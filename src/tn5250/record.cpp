@@ -14,7 +14,7 @@ std::vector<uint8_t> encode_record(const Record& rec) {
     out.push_back(uint8_t(len >> 8));
     out.push_back(uint8_t(len));
     out.push_back(uint8_t(kGdsRecordType >> 8));
-    out.push_back(uint8_t(kGdsRecordType));
+    out.push_back(uint8_t(kGdsRecordType & 0xFF));
     out.push_back(0x00);
     out.push_back(0x00);
     out.push_back(0x04);          // variable header length

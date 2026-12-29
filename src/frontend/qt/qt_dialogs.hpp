@@ -49,15 +49,15 @@ enum class ProfileEditMode {
 bool profile_editor_dialog(QWidget* owner, Profile& p, ProfileEditMode mode, const AppSettings& s,
                            const UserDirs& dirs, const std::string& title);
 
-// TLS Settings (from the profile editor): verify mode, fingerprint with a
-// Fetch button that reads the first TLS session's certificate off the UI
-// thread, and the optional minimum version.
-bool tls_settings_dialog(QWidget* owner, Profile& p, const AppSettings& s);
+// TLS Settings (from the profile editor): one session's verify mode,
+// fingerprint with a Fetch button that reads the certificate of its host off
+// the UI thread, and the optional minimum version.
+bool tls_settings_dialog(QWidget* owner, ProfileSession& p, const std::string& title, const AppSettings& s);
 
-// Printer Settings (from the profile editor) of session `session` (0-based):
+// Printer Settings (from the profile editor), with the window title `title`:
 // the paper under Proprinter output, and host fonts for the printer's faces
 // (Courier; with `laserjet`, also Line Printer, CG Times and Univers).
-bool printer_settings_dialog(QWidget* owner, ProfilePrinter& p, size_t session, bool laserjet);
+bool printer_settings_dialog(QWidget* owner, ProfilePrinter& p, const std::string& title, bool laserjet);
 
 // File > Connect to Profile: the profiles in the user folder with New,
 // Edit, Rename, Copy and Delete. Returns the profile to connect, or "".

@@ -332,6 +332,12 @@ void TelnetCodec::answer_environ(const std::vector<uint8_t>& req, std::vector<ui
     }
     note(desc);
 
+    if (devname_sent_ && items.size() == 1 && items[0].user &&
+        std::string(items[0].name.begin(), items[0].name.end()) == "DEVNAME") {
+        devname_refused_ = true;
+        note("  (DEVNAME asked for again: the host cannot use that device name; repeating it)");
+    }
+
     auto wanted = [&](const EnvVariable& v) {
         if (items.empty()) return true;
         for (const auto& it : items) {
@@ -350,6 +356,7 @@ void TelnetCodec::answer_environ(const std::vector<uint8_t>& req, std::vector<ui
         append_escaped_env(reply, reinterpret_cast<const uint8_t*>(v.name.data()), v.name.size());
         reply.push_back(ENV_VALUE);
         append_escaped_env(reply, v.value.data(), v.value.size());
+        if (v.user && v.name == "DEVNAME") devname_sent_ = true;
         sent += v.user ? " USERVAR " : " VAR ";
         sent += v.name + "=";
         if (loggable_variable(v.name)) sent += std::string(v.value.begin(), v.value.end());

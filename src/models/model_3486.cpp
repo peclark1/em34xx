@@ -89,6 +89,10 @@ protected:
         // Setup offers HP LaserJet printers; set to LaserJet III the port
         // carries PCL (observed: docs/printing.md).
         info_.laserjet_printer = true;
+        // The pointing-device port takes a PS/2 mouse (observed by the
+        // owner; docs/bringup-3486.md). The light pen it also takes is not
+        // modelled.
+        info_.pointing_devices = {"mouse"};
         info_.options = {
             {"vdo-shim", "TEMPORARY: stand in for the unmodelled video signature of the power-on display test "
                          "(off: POST stops at VDO)", true},
@@ -147,7 +151,7 @@ protected:
             "on 09h and 0Ch",
             "sessions: two displays, or display + printer (as the 3477; to be confirmed for the 3486)",
             "second keyboard-style serial port at 20144-20146 for a pointing device, interrupt on 0Eh, enable "
-            "20007 bit 1 (observed protocol and POST wrap test); modelled with no device attached",
+            "20007 bit 1 (observed protocol and POST wrap test); empty, or a PS/2 mouse with --mouse (experimental)",
         };
     }
 
@@ -167,8 +171,7 @@ public:
 
         parts::battery_backed_ram(m, 0x00000, kRamSize);
         parts::absent_option(m, "option-rom-absent", kOptionRomBase, kOptionRomSize);
-        // The alarm tone is not connected on this board's model yet.
-        SystemGateArray& sys = parts::system_gate_array(m, info_.clock_hz, straps, kLinkChannels3486, false);
+        SystemGateArray& sys = parts::system_gate_array(m, info_.clock_hz, straps, kLinkChannels3486);
         parts::link_engine(m, sys, info_.clock_hz, kLinkChannels3486, kLinkLayout3486);
         const parts::TwoWireBus i2c = parts::two_wire_bus(m);
         // A colour unit (display type 6) only goes on line with its monitor
@@ -186,7 +189,7 @@ public:
         DisplayController& disp =
             parts::display_controller(m, sys, i2c.bus, info_.clock_hz, kDisplayLayout3486, variant.colour,
                                       info_.option_on("vdo-shim", opt.switches));
-        parts::aux_port(m, sys, disp);
+        parts::aux_port(m, sys, disp, info_.clock_hz);
 
         for (LoadedRom& r : roms) {
             if (r.verdict != LoadedRom::Verdict::KnownBad) {

@@ -117,7 +117,7 @@ public:
         parts::battery_backed_ram(m, 0x00000, 0x20000);
         parts::absent_option(m, "xram-absent", 0x40000, 0x40000);
         parts::absent_option(m, "feature-rom-absent", 0xA0000, 0x20000);
-        SystemGateArray& sys = parts::system_gate_array(m, info_.clock_hz, straps, kLinkChannels3477, true);
+        SystemGateArray& sys = parts::system_gate_array(m, info_.clock_hz, straps, kLinkChannels3477);
         parts::link_engine(m, sys, info_.clock_hz, kLinkChannels3477, kLinkLayout3477);
         const parts::TwoWireBus i2c = parts::two_wire_bus(m);
         parts::display_controller(m, sys, i2c.bus, info_.clock_hz,

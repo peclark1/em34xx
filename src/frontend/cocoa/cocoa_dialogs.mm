@@ -385,6 +385,7 @@ bool em34xx::cocoa::ensure_model_roms(NSWindow* parent, const UserDirs& dirs, co
     NSPopUpButton* _startupProfile;
     NSPopUpButton* _tlsMin;
     NSPopUpButton* _burn;
+    NSButton* _sound;
 }
 
 - (void)build {
@@ -402,6 +403,7 @@ bool em34xx::cocoa::ensure_model_roms(NSWindow* parent, const UserDirs& dirs, co
     [_startupProfile.widthAnchor constraintGreaterThanOrEqualToConstant:180].active = YES;
     _tlsMin = popup(tls_version_items(""), self, @selector(changed:));
     _burn = popup({"Off", "Slow", "Fast", "Hyper"}, self, @selector(changed:));
+    _sound = check_box(@"Enable sound", self, @selector(changed:));
     NSButton* roms = push_button(@"ROM Images…", self, @selector(roms:));
     NSTextField* folder = small_label(ns(_dirs->root()));
     folder.selectable = YES;
@@ -413,10 +415,11 @@ bool em34xx::cocoa::ensure_model_roms(NSWindow* parent, const UserDirs& dirs, co
         @[ label(@"Startup:"), hstack(@[ _startup, _startupProfile ]) ],
         @[ label(@"Minimum TLS version:"), _tlsMin ],
         @[ label(@"Screen burn-in:"), _burn ],
+        @[ label(@"Sound:"), _sound ],
         @[ label(@"ROM images:"), roms ],
         @[ label(@"User folder:"), vstack(@[ folder, show ], 4) ],
     ]);
-    [g rowAtIndex:3].topPadding = 8;
+    [g rowAtIndex:4].topPadding = 8;
     set_content(_window, g);
 }
 
@@ -437,6 +440,7 @@ bool em34xx::cocoa::ensure_model_roms(NSWindow* parent, const UserDirs& dirs, co
         if (kTlsVersions[i] == _settings->tls_min_version) tls = NSInteger(i);
     [_tlsMin selectItemAtIndex:tls];
     [_burn selectItemAtIndex:NSInteger(_settings->burn_in)];
+    _sound.state = _settings->sound ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)changed:(id)sender {
@@ -454,6 +458,7 @@ bool em34xx::cocoa::ensure_model_roms(NSWindow* parent, const UserDirs& dirs, co
         if (tv >= 0 && size_t(tv) < kTlsVersionCount) s.tls_min_version = kTlsVersions[tv];
         const NSInteger burn = _burn.indexOfSelectedItem;
         if (burn >= 0 && burn <= NSInteger(BurnSpeed::Hyper)) s.burn_in = BurnSpeed(burn);
+        s.sound = _sound.state == NSControlStateValueOn;
         if (_changed) _changed(before);
     });
 }
@@ -531,13 +536,6 @@ struct FetchJob {
     bool wanted = true;   // false once the sheet is gone or a newer fetch started
 };
 
-// The session whose certificate Fetch reads: the first that uses TLS
-// (session 1 when none does yet).
-size_t tls_fetch_session(const Profile& p) {
-    for (size_t i = 0; i < p.sessions.size(); ++i)
-        if (p.sessions[i].used() && p.sessions[i].tls) return i;
-    return 0;
-}
 } // namespace
 
 @interface EMTlsController : NSObject
@@ -545,7 +543,8 @@ size_t tls_fetch_session(const Profile& p) {
 
 @implementation EMTlsController {
   @public
-    Profile _p;
+    ProfileSession _p;
+    std::string _title;
     const AppSettings* _s;
     std::shared_ptr<FetchJob> _job;
     NSPanel* _panel;
@@ -559,20 +558,18 @@ size_t tls_fetch_session(const Profile& p) {
 }
 
 - (void)build {
-    _panel = make_panel(@"TLS Settings", NSMakeSize(560, 420));
+    _panel = make_panel(ns(_title), NSMakeSize(560, 420));
     _system = radio(@"Verify the certificate normally (system trust store and host name)", self, @selector(mode:));
     _any = radio(@"Accept all certificates (insecure)", self, @selector(mode:));
     _hash = radio(@"Accept only the certificate with this SHA-256 fingerprint:", self, @selector(mode:));
-    _hashField = text_field(ns(_p.tls_cert_sha256), 520);
+    _hashField = text_field(ns(_p.cert_sha256), 520);
     _hashField.placeholderString = @"AB:CD:…";
     _hashField.font = [NSFont monospacedSystemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightRegular];
     _fetch = push_button(@"Fetch", self, @selector(fetch:));
-    const size_t fs = tls_fetch_session(_p);
-    const ProfileSession& src = _p.sessions[fs];
-    NSTextField* from = small_label(src.used() ? ns(format("Reads the certificate from %s:%u (session %zu).",
-                                                           src.host.c_str(), unsigned(src.port), fs + 1))
-                                               : @"Enter the host of session 1 first.");
-    _fetch.enabled = src.used();
+    NSTextField* from = small_label(_p.used() ? ns(format("Reads the certificate from %s:%u.", _p.host.c_str(),
+                                                          unsigned(_p.port)))
+                                              : @"Enter the host first.");
+    _fetch.enabled = _p.used();
     NSTextView* cert = nil;
     NSScrollView* certView = text_view(520, 130, &cert);
     _cert = cert;
@@ -590,7 +587,7 @@ size_t tls_fetch_session(const Profile& p) {
     NSStackView* hashRow = vstack(@[ _hashField, hstack(@[ _fetch, from ]) ], 6);
     hashRow.edgeInsets = NSEdgeInsetsMake(0, 18, 0, 0);
     NSStackView* content = vstack(@[
-        label(@"Certificate check for the sessions that use TLS:"), _system, _any, _hash, hashRow, certView,
+        label(@"Certificate check:"), _system, _any, _hash, hashRow, certView,
         hstack(@[ label(@"Minimum TLS version:"), _minVer ]), button_row(@[], @[ cancel, ok ])
     ], 8);
     [content.arrangedSubviews.lastObject.widthAnchor constraintEqualToAnchor:content.widthAnchor].active = YES;
@@ -615,9 +612,8 @@ size_t tls_fetch_session(const Profile& p) {
         auto job = std::make_shared<FetchJob>();
         _job = job;
         TelnetConfig cfg;
-        const ProfileSession& src = _p.sessions[tls_fetch_session(_p)];
-        cfg.host = src.host;
-        cfg.port = src.port;
+        cfg.host = _p.host;
+        cfg.port = _p.port;
         cfg.tls = true;
         cfg.tls_min_version = _s->tls_min_version;
         const NSInteger mv = _minVer.indexOfSelectedItem;
@@ -664,15 +660,15 @@ size_t tls_fetch_session(const Profile& p) {
 - (void)ok:(id)sender {
     (void)sender;
     guarded([&] {
-        Profile p = _p;
+        ProfileSession p = _p;
         p.tls_mode = _any.state == NSControlStateValueOn    ? ProfileTlsMode::AcceptAll
                      : _hash.state == NSControlStateValueOn ? ProfileTlsMode::Fingerprint
                                                             : ProfileTlsMode::System;
-        p.tls_cert_sha256 = trim(str(_hashField.stringValue));
+        p.cert_sha256 = trim(str(_hashField.stringValue));
         Sha256Digest digest;
-        if (!p.tls_cert_sha256.empty() && parse_sha256_fingerprint(p.tls_cert_sha256, digest))
-            p.tls_cert_sha256 = format_sha256_fingerprint(digest);   // canonical form
-        if (p.tls_mode == ProfileTlsMode::Fingerprint && !parse_sha256_fingerprint(p.tls_cert_sha256, digest)) {
+        if (!p.cert_sha256.empty() && parse_sha256_fingerprint(p.cert_sha256, digest))
+            p.cert_sha256 = format_sha256_fingerprint(digest);   // canonical form
+        if (p.tls_mode == ProfileTlsMode::Fingerprint && !parse_sha256_fingerprint(p.cert_sha256, digest)) {
             error_alert(_panel, "Not a SHA-256 fingerprint.", "");
             return;
         }
@@ -690,9 +686,11 @@ size_t tls_fetch_session(const Profile& p) {
 
 @end
 
-bool em34xx::cocoa::tls_settings_dialog(NSWindow* parent, Profile& p, const AppSettings& s) {
+bool em34xx::cocoa::tls_settings_dialog(NSWindow* parent, ProfileSession& p, const std::string& title,
+                                        const AppSettings& s) {
     EMTlsController* c = [EMTlsController new];
     c->_p = p;
+    c->_title = title;
     c->_s = &s;
     [c build];
     const NSModalResponse r = run_sheet(c->_panel, parent);
@@ -711,7 +709,7 @@ bool em34xx::cocoa::tls_settings_dialog(NSWindow* parent, Profile& p, const AppS
 @implementation EMPrinterController {
   @public
     ProfilePrinter _p;
-    size_t _session;
+    std::string _title;
     bool _laserjet;
     NSPanel* _panel;
     NSPopUpButton* _paper;
@@ -733,7 +731,7 @@ bool em34xx::cocoa::tls_settings_dialog(NSWindow* parent, Profile& p, const AppS
 }
 
 - (void)build {
-    _panel = make_panel(ns(format("Printer Settings: Session %zu", _session + 1)), NSMakeSize(420, 200));
+    _panel = make_panel(ns(_title), NSMakeSize(420, 200));
     std::vector<std::string> papers;
     for (PaperStyle s : {PaperStyle::Plain, PaperStyle::GreenBar, PaperStyle::BlueBar})
         papers.push_back(paper_style_label(s));
@@ -786,10 +784,11 @@ bool em34xx::cocoa::tls_settings_dialog(NSWindow* parent, Profile& p, const AppS
 
 @end
 
-bool em34xx::cocoa::printer_settings_dialog(NSWindow* parent, ProfilePrinter& p, size_t session, bool laserjet) {
+bool em34xx::cocoa::printer_settings_dialog(NSWindow* parent, ProfilePrinter& p, const std::string& title,
+                                            bool laserjet) {
     EMPrinterController* c = [EMPrinterController new];
     c->_p = p;
-    c->_session = session;
+    c->_title = title;
     c->_laserjet = laserjet;
     [c build];
     if (run_sheet(c->_panel, parent) != NSModalResponseOK) return false;
@@ -800,20 +799,6 @@ bool em34xx::cocoa::printer_settings_dialog(NSWindow* parent, ProfilePrinter& p,
 // ===========================================================================
 // Profile editor
 
-
-namespace {
-std::string tls_summary(const Profile& p, const AppSettings& s) {
-    std::string m;
-    switch (p.tls_mode) {
-    case ProfileTlsMode::System: m = "verify normally"; break;
-    case ProfileTlsMode::AcceptAll: m = "accept all certificates (insecure)"; break;
-    case ProfileTlsMode::Fingerprint: m = "accept the certificate " + p.tls_cert_sha256.substr(0, 23) + "…"; break;
-    }
-    TlsVersion v = s.tls_min_version;
-    if (!p.tls_min_version.empty()) parse_tls_version(p.tls_min_version, v);
-    return m + ", minimum " + tls_version_label(v);
-}
-} // namespace
 
 @interface EMProfileController : NSObject <NSTextFieldDelegate>
 @end
@@ -833,15 +818,23 @@ std::string tls_summary(const Profile& p, const AppSettings& s) {
     NSPopUpButton* _model;
     NSPopUpButton* _subtype;
     NSButton* _crt;
+    NSButton* _mouse;   // a mouse on the pointing-device port (Profile::pointing_device)
     // One segment per session of the terminal (ModelInfo::sessions); the
     // fields show the selected one.
     NSSegmentedControl* _sessions;
     size_t _session;
+    // How the terminal reaches its host (app/attachments.hpp): one protocol
+    // for the whole terminal, of the kinds its line has. The session
+    // segments are hidden for one that carries the whole cable.
+    NSPopUpButton* _protocol;
+    std::vector<const Attachment*> _kinds;
+    NSGridView* _fields;
+    NSTextField* _hostLabel;
+    NSTextField* _portLabel;
     NSTextField* _host;
     NSTextField* _port;
     NSTextField* _dev;
     NSButton* _tls;
-    NSTextField* _tlsSummary;
     NSButton* _tlsButton;
     NSButton* _printerButton;
 }
@@ -857,38 +850,70 @@ std::string tls_summary(const Profile& p, const AppSettings& s) {
     _dev.placeholderString = @"optional";
     _dev.delegate = self;
     _tls = check_box(@"Use TLS", self, @selector(tlsToggled:));
-    NSGridView* g = form(@[
-        @[ label(@"Host:"), hstack(@[ _host, label(@"Port:"), _port ]) ],
+    _protocol = popup({}, self, @selector(protocolChosen:));
+    _tlsButton = push_button(@"TLS Settings…", self, @selector(tlsSettings:));
+    _printerButton = push_button(@"Printer Settings…", self, @selector(printerSettings:));
+    _hostLabel = label(@"Host:");
+    _portLabel = label(@"Port:");
+    _fields = form(@[
+        @[ _hostLabel, hstack(@[ _host, _portLabel, _port ]) ],
         @[ label(@"Device name:"), hstack(@[ _dev, _tls ], 16) ],
     ]);
-    NSStackView* box = vstack(@[ _sessions, g ], 10);
+    NSStackView* box = vstack(@[ hstack(@[ label(@"Protocol:"), _protocol ]), _sessions, _fields,
+                                 hstack(@[ _tlsButton, _printerButton ], 12) ], 10);
     box.alignment = NSLayoutAttributeLeading;
-    return group(@"Sessions", box);
+    return group(@"Connection", box);
+}
+
+// The kinds the terminal's line has into the Protocol list.
+- (void)fillProtocols {
+    _p.fit_attachment();
+    _kinds = profile_attachments(_p.line());
+    [_protocol removeAllItems];
+    for (const Attachment* a : _kinds) {
+        [_protocol addItemWithTitle:ns(a->label)];
+        if (a == _p.attachment()) [_protocol selectItemAtIndex:_protocol.numberOfItems - 1];
+    }
 }
 
 // Show session _session in the fields.
 - (void)showSession {
     const ProfileSession& ps = _p.session(_session);
+    const Attachment* kind = _p.attachment();
     _host.placeholderString = _session == 0 ? @"host name or address" : @"optional";
     _host.stringValue = ns(ps.host);
-    _port.stringValue = ps.used() || _session == 0 ? ns(std::to_string(ps.port)) : @"";
+    _port.stringValue = ps.used() || (_session == 0 && ps.port) ? ns(std::to_string(ps.port)) : @"";
     _dev.stringValue = ns(ps.device_name);
     _tls.state = ps.tls ? NSControlStateValueOn : NSControlStateValueOff;
+    _host.enabled = kind && kind->uses(kFieldHost);
+    _port.enabled = kind && kind->uses(kFieldPort);
+    _hostLabel.textColor = _host.enabled ? NSColor.labelColor : NSColor.disabledControlTextColor;
+    _portLabel.textColor = _port.enabled ? NSColor.labelColor : NSColor.disabledControlTextColor;
+    // The device name row is for kinds that name a device; TLS likewise.
+    [_fields rowAtIndex:1].hidden = !(kind && kind->uses(kFieldDeviceName)) && !(kind && kind->uses(kFieldTls));
+    _dev.hidden = !(kind && kind->uses(kFieldDeviceName));
+    _tls.hidden = !(kind && kind->uses(kFieldTls));
+    [self updateSettings];
 }
 
 // Read the fields into session _session; false (with a message unless
 // quiet) when the port is invalid.
 - (bool)storeSession:(bool)quiet {
+    const Attachment* kind = _p.attachment();
     ProfileSession s = _p.session(_session);
     s.host = trim(str(_host.stringValue));
     s.device_name = trim(str(_dev.stringValue));
-    s.tls = _tls.state == NSControlStateValueOn;
+    s.tls = _tls.state == NSControlStateValueOn && kind && kind->uses(kFieldTls);
+    if (kind) s.protocol = kind->id;
     const std::string port = trim(str(_port.stringValue));
     uint64_t v = 0;
-    if (port.empty()) v = s.tls ? 992 : 23;
+    if (port.empty() && kind && (s.tls ? kind->tls_port : kind->port)) v = s.tls ? kind->tls_port : kind->port;
+    else if (port.empty() && !s.used()) v = 0;
     else if (!parse_uint(port, v) || v == 0 || v > 65535) {
         if (!quiet)
-            error_alert(_panel, format("The port of session %zu is not valid.", _session + 1),
+            error_alert(_panel,
+                        _p.whole_cable() ? std::string("The port is not valid.")
+                                         : format("The port of session %zu is not valid.", _session + 1),
                         "A port is a number from 1 to 65535.");
         return false;
     }
@@ -900,12 +925,14 @@ std::string tls_summary(const Profile& p, const AppSettings& s) {
 // The session segments: one per session of the selected terminal, and one
 // for each used session past them (so that it can be cleared).
 - (void)fillSessions {
+    [self fillProtocols];
     const size_t n = _p.session_slots();
     _sessions.segmentCount = NSInteger(n);
     for (size_t i = 0; i < n; ++i) [_sessions setLabel:ns(format("Session %zu", i + 1)) forSegment:NSInteger(i)];
     [_sessions sizeToFit];
-    if (_session >= n) _session = 0;
+    if (_session >= n || _p.whole_cable()) _session = 0;
     _sessions.selectedSegment = NSInteger(_session);
+    _sessions.hidden = _p.whole_cable();
     [self showSession];
 }
 
@@ -919,7 +946,6 @@ std::string tls_summary(const Profile& p, const AppSettings& s) {
         }
         _session = sel < 0 ? 0 : size_t(sel);
         [self showSession];
-        [self updatePrinter];
     });
 }
 
@@ -1012,17 +1038,24 @@ std::string tls_summary(const Profile& p, const AppSettings& s) {
     });
 }
 
-// The session segments follow the terminal's sessions.
-- (void)followModel {
-    [self read:true];
-    [self fillSessions];
-    [self updateTls];
-    [self updatePrinter];
+// The mouse box follows the terminal type: a type without the
+// pointing-device port takes no mouse.
+- (void)fitMouse {
+    const NSInteger m = _model.indexOfSelectedItem;
+    const bool port = m >= 0 && size_t(m) < _models.size() &&
+                      pointing_device_error(_models[size_t(m)]->info(), "mouse").empty();
+    if (!port) _p.pointing_device.clear();
+    _mouse.enabled = port;
+    _mouse.state = port && _p.pointing_device == "mouse" ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
-// Printer Settings is for a session that can be the printer (twinax units).
-- (void)updatePrinter {
-    _printerButton.enabled = _p.session_kind(_session) != SessionKind::Display;
+// The session segments (and the mouse box) follow the terminal.
+- (void)followModel {
+    // Keep a tick made before the type changed.
+    if (_mouse.enabled) _p.pointing_device = _mouse.state == NSControlStateValueOn ? "mouse" : "";
+    [self fitMouse];
+    [self read:true];
+    [self fillSessions];
 }
 
 - (void)printerSettings:(id)sender {
@@ -1031,7 +1064,10 @@ std::string tls_summary(const Profile& p, const AppSettings& s) {
         [self read:true];
         const Model* m = find_model(_p.model);
         const bool laserjet = m && m->info().laserjet_printer;
-        printer_settings_dialog(_panel, _p.session(_session).printer, _session, laserjet);
+        printer_settings_dialog(_panel, _p.session(_session).printer,
+                                _p.whole_cable() ? "Printer Settings"
+                                                 : format("Printer Settings: Session %zu", _session + 1),
+                                laserjet);
     });
 }
 
@@ -1045,17 +1081,13 @@ std::string tls_summary(const Profile& p, const AppSettings& s) {
     _model = popup({}, self, @selector(modelChosen:));
     _subtype = popup({}, self, @selector(phosphorChosen:));
     _crt = check_box(@"Scan lines", nil, nil);
+    _mouse = check_box(@"Enable mouse support", nil, nil);
     NSGridView* terminal = form(@[
         @[ label(@"Terminal type:"), _model ],
         @[ label(@"CRT type:"), hstack(@[ _subtype, _crt ], 16) ],
+        @[ empty(), _mouse ],
     ]);
     NSView* sessions = [self sessionBox];
-    _tlsSummary = wrapping_label(@"", 340);
-    _tlsSummary.selectable = NO;
-    _tlsButton = push_button(@"TLS Settings…", self, @selector(tlsSettings:));
-    _printerButton = push_button(@"Printer Settings…", self, @selector(printerSettings:));
-    NSStackView* tlsRow = hstack(@[ _tlsSummary, _tlsButton, _printerButton ], 12);
-    tlsRow.alignment = NSLayoutAttributeCenterY;
     NSButton* cancel = push_button(@"Cancel", self, @selector(cancel:));
     make_cancel(cancel);
     NSButton* ok = push_button(_mode == ProfileEditMode::Connect ? @"Connect"
@@ -1063,7 +1095,7 @@ std::string tls_summary(const Profile& p, const AppSettings& s) {
                                                                  : @"OK",
                                self, @selector(ok:));
     make_default(ok);
-    NSStackView* content = vstack(@[ terminal, sessions, tlsRow, button_row(@[], @[ cancel, ok ]) ], 14);
+    NSStackView* content = vstack(@[ terminal, sessions, button_row(@[], @[ cancel, ok ]) ], 14);
     for (NSView* v in @[ sessions, content.arrangedSubviews.lastObject ])
         [v.widthAnchor constraintEqualToAnchor:content.widthAnchor].active = YES;
     set_content(_panel, content);
@@ -1072,11 +1104,10 @@ std::string tls_summary(const Profile& p, const AppSettings& s) {
     [self fillModels:_p.variant];
     [self fillPhosphors:_p.phosphor];
     _crt.state = _p.crt ? NSControlStateValueOn : NSControlStateValueOff;
+    [self fitMouse];
     _session = 0;
     [self fillSessions];
     _panel.initialFirstResponder = _host;
-    [self updateTls];
-    [self updatePrinter];
 }
 
 // Device names have at most 10 characters (Windows' edit limit, likewise).
@@ -1094,32 +1125,45 @@ std::string tls_summary(const Profile& p, const AppSettings& s) {
         _p.phosphor = [self selectedPhosphor];
     }
     _p.crt = _crt.state == NSControlStateValueOn;
+    _p.pointing_device = _mouse.state == NSControlStateValueOn ? "mouse" : "";
     return [self storeSession:quiet];
 }
 
-- (void)updateTls {
-    [self storeSession:true];
-    std::string which;
-    for (size_t i = 0; i < _p.sessions.size(); ++i)
-        if (_p.sessions[i].used() && _p.sessions[i].tls)
-            which += which.empty() ? format("session %zu", i + 1) : format(", %zu", i + 1);
-    _tlsButton.enabled = !which.empty();
-    _tlsSummary.stringValue = which.empty() ? @"" : ns("TLS for " + which + ": " + tls_summary(_p, *_s) + ".");
+// TLS Settings is for a session with Use TLS ticked, Printer Settings for one
+// that can be the printer (twinax units).
+- (void)updateSettings {
+    const Attachment* kind = _p.attachment();
+    _tlsButton.hidden = !(kind && kind->uses(kFieldTls));
+    _tlsButton.enabled = _tls.state == NSControlStateValueOn;
+    _printerButton.enabled = _p.can_print(_session);
 }
 
 // Switch the session's conventional port along with TLS.
 - (void)tlsToggled:(NSButton*)sender {
     const bool on = sender.state == NSControlStateValueOn;
+    const Attachment* kind = _p.attachment();
     const std::string port = trim(str(_port.stringValue));
-    if (port == (on ? "23" : "992")) _port.stringValue = on ? @"992" : @"23";
-    [self updateTls];
+    if (kind && port == std::to_string(on ? kind->port : kind->tls_port))
+        _port.stringValue = ns(std::to_string(on ? kind->tls_port : kind->port));
+    [self updateSettings];
+}
+
+- (void)protocolChosen:(id)sender {
+    (void)sender;
+    guarded([&] {
+        const NSInteger sel = _protocol.indexOfSelectedItem;
+        if (sel < 0 || size_t(sel) >= _kinds.size()) return;
+        [self storeSession:true];
+        _p.set_attachment(*_kinds[size_t(sel)]);
+        [self fillSessions];
+    });
 }
 
 - (void)tlsSettings:(id)sender {
     (void)sender;
     guarded([&] {
-        [self read:true];
-        if (tls_settings_dialog(_panel, _p, *_s)) [self updateTls];
+        if (![self read:false]) return;
+        tls_settings_dialog(_panel, _p.session(_session), format("TLS Settings: Session %zu", _session + 1), *_s);
     });
 }
 
@@ -1703,6 +1747,8 @@ bool entry_dialog(NSWindow* parent, KeymapEntry& e) {
     KeymapFile _file;
     KeymapFile _default;
     NSPanel* _panel;
+    NSPopUpButton* _layout;
+    std::vector<const KeymapTemplate*> _choices;
     NSTableView* _table;
     NSTextField* _base;
     NSSegmentedControl* _addRemove;
@@ -1710,7 +1756,8 @@ bool entry_dialog(NSWindow* parent, KeymapEntry& e) {
 }
 
 - (void)build {
-    _panel = make_panel(@"Keymap", NSMakeSize(640, 440));
+    _panel = make_panel(@"Keymap", NSMakeSize(640, 480));
+    _layout = popup({}, self, @selector(layoutChanged:));
     _table = [NSTableView new];
     [_table addTableColumn:column(@"host", @"Mac key", 120)];
     [_table addTableColumn:column(@"mods", @"Modifiers", 100)];
@@ -1733,20 +1780,41 @@ bool entry_dialog(NSWindow* parent, KeymapEntry& e) {
     _addRemove.translatesAutoresizingMaskIntoConstraints = NO;
     _edit = push_button(@"Edit…", self, @selector(edit:));
     NSButton* reset = push_button(@"Restore Defaults", self, @selector(reset:));
-    NSButton* tn5250 = push_button(@"Use tn5250 Layout", self, @selector(useTn5250:));
     NSButton* cancel = push_button(@"Cancel", self, @selector(cancel:));
     make_cancel(cancel);
     NSButton* ok = push_button(@"OK", self, @selector(ok:));
     make_default(ok);
-    NSStackView* content =
-        vstack(@[ sv, _base, button_row(@[ _addRemove, _edit, reset, tn5250 ], @[ cancel, ok ]) ], 10);
+    NSStackView* content = vstack(@[
+        hstack(@[ label(@"Layout:"), _layout ]), _base, label(@"Your changes:"), sv,
+        button_row(@[ _addRemove, _edit, reset ], @[ cancel, ok ])
+    ],
+                                  10);
     [content.arrangedSubviews.lastObject.widthAnchor constraintEqualToAnchor:content.widthAnchor].active = YES;
     [sv.widthAnchor constraintEqualToAnchor:content.widthAnchor].active = YES;
     set_content(_panel, content);
     [self fill:0];
 }
 
+// The layout choices, with the file's base selected.
+- (void)fillLayouts {
+    _choices = keymap_layout_choices(_file.base);
+    [_layout removeAllItems];
+    for (const KeymapTemplate* t : _choices) {
+        [_layout.menu addItem:[[NSMenuItem alloc] initWithTitle:ns(t->name) action:nil keyEquivalent:@""]];
+        if (find_keymap_template(_file.base) == t) [_layout selectItemAtIndex:_layout.numberOfItems - 1];
+    }
+}
+
+- (void)layoutChanged:(id)sender {
+    (void)sender;
+    const NSInteger i = _layout.indexOfSelectedItem;
+    if (i < 0 || size_t(i) >= _choices.size()) return;
+    _file.base = _choices[size_t(i)]->id;
+    [self fill:_table.selectedRow];
+}
+
 - (void)fill:(NSInteger)select {
+    [self fillLayouts];
     [_table reloadData];
     select_row(_table, std::min(select, NSInteger(_file.entries.size()) - 1));
     _base.stringValue = ns(keymap_base_text(_file.base));
@@ -1817,22 +1885,13 @@ bool entry_dialog(NSWindow* parent, KeymapEntry& e) {
 - (void)reset:(id)sender {
     (void)sender;
     guarded([&] {
+        const KeymapTemplate* t = find_keymap_template(_default.base);
         if (!ask(_panel, "Restore the default keymap?",
-                 "The default is the IBM Personal Communications (PCOMM) layout for Mac keyboards: Return is "
-                 "Enter, and the key labelled enter (fn+Return on laptops) is Field Exit.",
+                 "Your changes are removed and the layout becomes " +
+                     std::string(t ? t->name : _default.base.c_str()) + ".",
                  "Restore Defaults", "Cancel"))
             return;
         _file = _default;
-        [self fill:0];
-    });
-}
-
-- (void)useTn5250:(id)sender {
-    (void)sender;
-    guarded([&] {
-        if (!ask(_panel, "Replace the keymap with the tn5250 layout?", "", "Replace", "Cancel"))
-            return;
-        _file = tn5250_keymap_file();
         [self fill:0];
     });
 }

@@ -22,30 +22,15 @@ void apply_station_tls(TelnetConfig& cfg, const StationConfig& station) {
     TlsVersion v;
     if (!station.tls_min_version.empty() && parse_tls_version(station.tls_min_version, v)) cfg.tls_min_version = v;
     if (!station.tls_max_version.empty() && parse_tls_version(station.tls_max_version, v)) cfg.tls_max_version = v;
+    TlsVerify verify;
+    if (!station.tls_verify.empty() && parse_tls_verify(station.tls_verify, verify)) {
+        cfg.tls_verify = verify;
+        cfg.tls_cert_sha256.clear();
+    }
     if (!station.tls_cert_sha256.empty()) {
         cfg.tls_cert_sha256 = station.tls_cert_sha256;
         cfg.tls_verify = TlsVerify::System;   // a pin decides alone
     }
-}
-
-const char* twinax_host_kind_name(TwinaxHostKind kind) {
-    switch (kind) {
-    case TwinaxHostKind::None: return "none";
-    case TwinaxHostKind::Script: return "script";
-    case TwinaxHostKind::Tn5250: return "tn5250";
-    case TwinaxHostKind::Wsc: return "wsc";
-    }
-    return "?";
-}
-
-bool parse_twinax_host_kind(const std::string& text, TwinaxHostKind& out) {
-    const std::string t = to_lower(text);
-    if (t == "none") out = TwinaxHostKind::None;
-    else if (t == "script") out = TwinaxHostKind::Script;
-    else if (t == "tn5250") out = TwinaxHostKind::Tn5250;
-    else if (t == "wsc") out = TwinaxHostKind::Wsc;
-    else return false;
-    return true;
 }
 
 const char* station_type_name(StationType type) {
@@ -113,6 +98,9 @@ std::string TwinaxConfig::validate(unsigned max_sessions, int max_printers) cons
             return format("station %u: tls_min_version must be ssl3, 1.0, 1.1, 1.2 or 1.3", st.address);
         if (!st.tls_max_version.empty() && !parse_tls_version(st.tls_max_version, v))
             return format("station %u: tls_max_version must be ssl3, 1.0, 1.1, 1.2, 1.3 or any", st.address);
+        TlsVerify verify;
+        if (!st.tls_verify.empty() && !parse_tls_verify(st.tls_verify, verify))
+            return format("station %u: tls_verify must be system or none", st.address);
         Sha256Digest d;
         if (!st.tls_cert_sha256.empty() && !parse_sha256_fingerprint(st.tls_cert_sha256, d))
             return format("station %u: tls_cert_sha256 is not a SHA-256 fingerprint", st.address);

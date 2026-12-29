@@ -13,10 +13,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
-#include <dirent.h>
 
 using namespace em34xx;
 using nlohmann::json;
@@ -94,16 +94,14 @@ int main(int argc, char** argv) {
     json meta = json::parse(meta_text)["opcodes"];
 
     std::vector<std::string> files;
-    if (DIR* d = opendir(dir.c_str())) {
-        while (dirent* e = readdir(d)) {
-            std::string n = e->d_name;
-            if (n.size() > 8 && n.compare(n.size() - 8, 8, ".json.gz") == 0) {
-                bool want = prefixes.empty();
-                for (auto& p : prefixes) if (n.compare(0, p.size(), p) == 0) want = true;
-                if (want) files.push_back(n);
-            }
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        std::string n = e.path().filename().string();
+        if (n.size() > 8 && n.compare(n.size() - 8, 8, ".json.gz") == 0) {
+            bool want = prefixes.empty();
+            for (auto& p : prefixes) if (n.compare(0, p.size(), p) == 0) want = true;
+            if (want) files.push_back(n);
         }
-        closedir(d);
     }
     std::sort(files.begin(), files.end());
 

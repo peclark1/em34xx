@@ -37,6 +37,20 @@ void Tn5250DisplayAdapter::screen_snapshot(ScreenState& out) const {
     out.clicker = snap.indicators.clicker;   // off when locked or in error (FR 16.1.2, 16.1.5)
 }
 
+void Tn5250DisplayAdapter::pointer_action(const PointerAction& a) {
+    tn5250::PointerEvent ev;
+    ev.button = a.button == PointerAction::Button::Left ? tn5250::PointerButton::Left
+                : a.button == PointerAction::Button::Right ? tn5250::PointerButton::Right
+                                                           : tn5250::PointerButton::Middle;
+    ev.action = a.kind == PointerAction::Kind::Press ? tn5250::PointerAction::Press
+                : a.kind == PointerAction::Kind::Release ? tn5250::PointerAction::Release
+                                                         : tn5250::PointerAction::DoubleClick;
+    ev.shift = a.shift;
+    ev.row = int(a.row);
+    ev.col = int(a.col);
+    session_.pointer_event(ev);
+}
+
 void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
     using K = OperatorAction::Kind;
     using tn5250::Key;
@@ -106,7 +120,8 @@ void Tn5250DisplayAdapter::operator_action(const OperatorAction& a) {
     case KeyFunction::Reset: k = Key::Reset; break;
     case KeyFunction::FieldMark: k = Key::FieldMark; break;
     case KeyFunction::Hex: k = Key::Hex; break;
-    default: return;   // Record/Play, Test, Set CP: not modelled by the engine
+    case KeyFunction::Test: k = Key::TestRequest; break;
+    default: return;   // Record/Play, Set CP: not modelled by the engine
     }
     const int before = session_.cursor_row() * session_.cols() + session_.cursor_col();
     const auto result = session_.key_function(k);

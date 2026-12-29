@@ -1,0 +1,274 @@
+# em34xx host keymap: the built-in "unicomp" map written out.
+#
+# Loading this file (--keymap keymaps/unicomp-pc5250.toml) gives the same
+# result as --keymap unicomp; a unit test keeps the two in step.
+#
+# The Unicomp PC/5250 keyboard is a 122-key PC keyboard: its 5250 keys send
+# combinations of ordinary 101-key codes, chosen for IBM Client Access
+# (documented: "Unicomp PC/5250 Keyboard", Unicomp, 2001). Most of them are
+# PCOMM's defaults too, so this is the pcomm map (keymaps/pcomm-like.toml)
+# plus the rules at the end of this file:
+#
+#   New Line key   sends Shift+Right Ctrl  -> New Line
+#   Pg Dn "Rule"   Alt+Page Down           -> Rule
+#   R'crd key      Ctrl+Shift+3            -> Record
+#   Play key       Ctrl+Shift+4            -> Play
+#
+# PCOMM's Shift+Enter (New Line) and Ctrl+Home (Rule) still work. Not mapped:
+# Zoom (Alt+Insert, a Client Access window function, no terminal key), and
+# cent and bar on Ctrl+2 / Shift+Ctrl+2 (later keyboards have Scroll Lock on
+# the key that sent them). See docs/keyboard.md for the syntax.
+
+# The positional base also holds Shift+F1..F12 -> F13..F24 on the 122-key
+# keyboard (unless --no-shift-fkeys / shift_fkeys = false).
+base = "positional"
+
+# Esc: Attention; Shift+Esc: System Request.
+[[map]]
+host = "Escape"
+to = "attn"
+
+[[map]]
+host = "Escape"
+mods = "shift"
+to = "sysrq"
+
+# Alt+F1: Help.
+[[map]]
+host = "F1"
+mods = "alt"
+to = "help"
+
+# Pause: Clear; Ctrl+Pause: Print (host print); Alt+Pause: Test.
+[[map]]
+host = "Pause"
+to = "clear"
+
+[[map]]
+host = "Pause"
+mods = "ctrl"
+to = "print"
+
+[[map]]
+host = "Pause"
+mods = "alt"
+to = "test"
+
+# Print Screen: Print. (PCOMM leaves this key to Windows; ours.)
+[[map]]
+host = "PrintScreen"
+to = "print"
+
+# Shift+Tab: Backtab (the 122-key keyboard's Field Backspace key).
+[[map]]
+host = "Tab"
+mods = "shift"
+to = "backtab"
+
+# Enter: Field Exit; Shift+Enter: New Line.
+[[map]]
+host = "Enter"
+to = "fieldexit"
+
+[[map]]
+host = "Enter"
+mods = "shift"
+to = "newline"
+
+# Left Ctrl: Reset (Alt+Left Ctrl: Quit), Right Ctrl: Enter, when tapped;
+# Ctrl otherwise.
+[[map]]
+host = "LCtrl"
+mods = "*"
+to = "reset"
+tap = true
+
+[[map]]
+host = "LCtrl"
+mods = "alt"
+to = "quit"
+tap = true
+
+[[map]]
+host = "RCtrl"
+mods = "*"
+to = "enter"
+tap = true
+
+# Insert: Insert; Shift+Insert: Dup.
+[[map]]
+host = "Insert"
+mods = "*"
+to = "insert"
+
+[[map]]
+host = "Insert"
+mods = "shift"
+to = "dup"
+
+# Home: Home; Ctrl+Home: Rule.
+[[map]]
+host = "Home"
+mods = "*"
+to = "home"
+
+[[map]]
+host = "Home"
+mods = "ctrl"
+to = "rule"
+
+# Page Up: Roll Down (previous page); Alt+Page Up: Jump.
+[[map]]
+host = "PageUp"
+mods = "*"
+to = "rolldown"
+
+[[map]]
+host = "PageUp"
+mods = "alt"
+to = "jump"
+
+[[map]]
+host = "Delete"
+mods = "*"
+to = "delete"
+
+# End is Erase EOF in PCOMM; 5250 terminals have no such key. The 122-key
+# map swallows End, the Enhanced map keeps the (blank) key at its position.
+[[map]]
+host = "End"
+mods = "*"
+to = "none"
+keyboard = "122"
+
+[[map]]
+host = "End"
+mods = "*"
+to = "positional"
+keyboard = "enhanced"
+
+# Alt+End, Ctrl+Alt+End, AltGr+End: Erase Input.
+[[map]]
+host = "End"
+mods = "alt"
+to = "erinp"
+
+[[map]]
+host = "End"
+mods = ["ctrl", "alt"]
+to = "erinp"
+
+[[map]]
+host = "End"
+mods = "altgr"
+to = "erinp"
+
+# Page Down: Roll Up (next page).
+[[map]]
+host = "PageDown"
+mods = "*"
+to = "rollup"
+
+# Keypad: - Field Minus, + Field Plus, Enter Field Exit.
+[[map]]
+host = "KP_Minus"
+mods = "*"
+to = "field-"
+
+[[map]]
+host = "KP_Plus"
+mods = "*"
+to = "field+"
+
+[[map]]
+host = "KP_Enter"
+mods = "*"
+to = "fieldexit"
+
+# Host F13..F24, where the PC has them.
+[[map]]
+host = "F13"
+mods = "*"
+to = "f13"
+
+[[map]]
+host = "F14"
+mods = "*"
+to = "f14"
+
+[[map]]
+host = "F15"
+mods = "*"
+to = "f15"
+
+[[map]]
+host = "F16"
+mods = "*"
+to = "f16"
+
+[[map]]
+host = "F17"
+mods = "*"
+to = "f17"
+
+[[map]]
+host = "F18"
+mods = "*"
+to = "f18"
+
+[[map]]
+host = "F19"
+mods = "*"
+to = "f19"
+
+[[map]]
+host = "F20"
+mods = "*"
+to = "f20"
+
+[[map]]
+host = "F21"
+mods = "*"
+to = "f21"
+
+[[map]]
+host = "F22"
+mods = "*"
+to = "f22"
+
+[[map]]
+host = "F23"
+mods = "*"
+to = "f23"
+
+[[map]]
+host = "F24"
+mods = "*"
+to = "f24"
+
+# --- Unicomp PC/5250 additions ------------------------------------------------
+
+# The New Line key: Shift+Right Ctrl, on release if used alone (as Right
+# Ctrl's Enter).
+[[map]]
+host = "RCtrl"
+mods = "shift"
+to = "newline"
+tap = true
+
+# Rule: Alt+Page Down (the Pg Dn key's front legend).
+[[map]]
+host = "PageDown"
+mods = "alt"
+to = "rule"
+
+# Record and Play: the left block's R'crd and Play keys.
+[[map]]
+host = "3"
+mods = "ctrl shift"
+to = "record"
+
+[[map]]
+host = "4"
+mods = "ctrl shift"
+to = "play"

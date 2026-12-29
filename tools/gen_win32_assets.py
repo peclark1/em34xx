@@ -15,6 +15,9 @@ Writes into src/frontend/win32/res/:
   status16.bmp     status bar strip (16, 24, 32 px like the toolbar): session
   status24.bmp     orbs and TLS locks
   status32.bmp
+  toolbar<n>-dark.bmp, status<n>-dark.bmp
+                   the same for a dark theme (for_dark: light outlines; the
+                   orbs unchanged), used while Windows runs apps dark
 
 The glyphs are drawn from simple shapes in unit coordinates with 4x4
 supersampling, so every size is rendered, not scaled; the application icon
@@ -97,6 +100,21 @@ BLUE = (37, 99, 175, 255)
 GREY = (150, 156, 166, 255)
 LIGHT = (220, 224, 230, 255)
 AMBER = (230, 160, 40, 255)
+SIGN = (255, 255, 255, 255)   # a white sign on a coloured badge: white on any theme
+
+
+def for_dark(glyph):
+    """The glyph for a dark theme (gen_linux_assets.py): every neutral colour
+    (outline, paper, grey fill) turned over in lightness, keeping its tint, so
+    the dark outlines come out light; the colours that carry a meaning (green,
+    red, amber, blue) and the white signs on them (SIGN) stay as they are."""
+    def turn(col):
+        r, g, b, a = col
+        if col == SIGN or max(r, g, b) - min(r, g, b) > 30:
+            return col
+        shift = 255 - 2 * (r + g + b) / 3
+        return tuple(int(max(0, min(255, round(v + shift)))) for v in (r, g, b)) + (a,)
+    return [(shape, turn(col)) for shape, col in glyph]
 
 
 def outlined(shape_outer, shape_inner, edge, fill):
@@ -126,7 +144,7 @@ def g_connect():
 def g_new_connection():
     badge = union(rect(0.66, 0.04, 0.78, 0.40), rect(0.54, 0.16, 0.90, 0.28))
     return plug(dx=-0.12) + [(circle(0.72, 0.22, 0.24), WHITE), (circle(0.72, 0.22, 0.20), GREEN),
-                             (badge, WHITE)]
+                             (badge, SIGN)]
 
 
 def g_reboot():
@@ -605,9 +623,14 @@ def main():
               g_reboot()]
     status = [g_orb(GREEN), g_orb(GREY), g_orb(RED), g_orb(AMBER), g_lock(True), g_lock(False),
               g_lock(True, True), g_lock(False, True)]
+    # For a dark theme (for_dark): light outlines; the orbs as they are.
+    glyphs_dark = [for_dark(g) for g in glyphs]
+    status_dark = status[:4] + [for_dark(g) for g in status[4:]]
     for s in (16, 24, 32):
         write_strip(os.path.join(OUT, "toolbar%d.bmp" % s), glyphs, s)
         write_strip(os.path.join(OUT, "status%d.bmp" % s), status, s)
+        write_strip(os.path.join(OUT, "toolbar%d-dark.bmp" % s), glyphs_dark, s)
+        write_strip(os.path.join(OUT, "status%d-dark.bmp" % s), status_dark, s)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/application.hpp"
 
-#include "host/coax/cut_controller.hpp"
 #include "em34xx_version.h"
 
 #include "app/host_link.hpp"
 #include "app/host_printer.hpp"
-#include "host/twinax/wsc/tn5250_bridge.hpp"
 #include "machine/emulator.hpp"
+#include "sound/audio_output.hpp"
+#include "sound/piezo.hpp"
 #include "models/model.hpp"
 #include "tray/job_recorder.hpp"
 #include "util/log.hpp"
@@ -74,7 +74,12 @@ bool AppTooling::requested(const AppConfig& cfg) {
 }
 
 Application::Application(std::unique_ptr<Frontend> frontend, std::unique_ptr<AppTooling> tooling)
-    : frontend_(std::move(frontend)), tooling_(std::move(tooling)) {}
+    : frontend_(std::move(frontend)), tooling_(std::move(tooling)) {
+    if (frontend_) {
+        sound_ = std::make_unique<PiezoSynth>();
+        audio_out_ = std::make_unique<AudioOutput>(*sound_);
+    }
+}
 
 Application::~Application() { finish(); }
 
@@ -99,6 +104,7 @@ bool Application::start(int argc, char** argv) {
     exit_code_ = 0;
     if (!configure(argc, argv)) return false;
     if (!build_machine()) return false;
+    if (audio_out_ && cfg_.sound) audio_out_->start();
     if (tooling_) return tooling_->start(*this, exit_code_);
     emu_->resume();
     return true;
@@ -225,6 +231,21 @@ std::string tube_name(const Model& model, const TerminalOptions& options) {
 std::unique_ptr<Machine> Application::make_machine(const Model& model, const TerminalOptions& options,
                                                    std::string& error) {
     const ModelInfo& info = model.info();
+    error = pointing_device_error(info, options.pointing_device);
+    if (!error.empty()) {
+        // An invalid configuration: name the models the device does fit.
+        std::vector<std::string> fits;
+        for (const Model* m : all_models())
+            for (const std::string& d : m->info().pointing_devices)
+                if (d == options.pointing_device) fits.push_back(m->info().name);
+        if (!fits.empty()) {
+            error += " (only a ";
+            for (size_t i = 0; i < fits.size(); ++i)
+                error += (i == 0 ? "" : i + 1 == fits.size() ? " or " : ", ") + fits[i];
+            error += " takes one)";
+        }
+        return nullptr;
+    }
     std::vector<LoadedRom> roms;
     std::vector<std::string> warnings;
     if (!load_roms(cfg_.rom_dir, info.roms_of(model.variant_for(options)), info.known_bad_roms, cfg_.allow_bad_rom, roms, warnings, error))
@@ -242,29 +263,10 @@ std::unique_ptr<Machine> Application::make_machine(const Model& model, const Ter
     }
     machine->bus().set_policy(cfg_.unmapped);
     machine->set_parallel_device(printer_.get());
+    if (sound_) sound_->set_enabled(cfg_.sound);
+    machine->set_sound_output(sound_.get());
     return machine;
 }
-
-namespace {
-// The local controller without a station list polls the terminal's
-// sessions as a profile does: session N at twinax address N - 1, a session
-// that can be either a display or the printer as whatever the terminal
-// answers (the address its Offline Setup gives the printer).
-TwinaxConfig local_controller_stations(TwinaxConfig twinax, const ModelInfo& info) {
-    if (twinax.host != TwinaxHostKind::Wsc || !twinax.stations.empty() || twinax.station_address != 0) return twinax;
-    for (size_t i = 0; i < info.sessions.size(); ++i) {
-        StationConfig st;
-        st.address = unsigned(i);
-        switch (info.sessions[i]) {
-        case SessionKind::Display: st.type = StationType::Display; break;
-        case SessionKind::Printer: st.type = StationType::Printer; break;
-        case SessionKind::DisplayOrPrinter: st.type = StationType::Auto; break;
-        }
-        twinax.stations.push_back(st);
-    }
-    return twinax;
-}
-} // namespace
 
 // ROMs, machine, Twinax host and emulator.
 bool Application::build_machine() {
@@ -289,61 +291,24 @@ bool Application::build_machine() {
     error = cfg_.twinax.validate(info.max_sessions(), info.max_printer_sessions());
     if (!error.empty()) return fail(error);
 
-    // The TN5250 bridge: the virtual workstation controller with one TN5250
-    // session per display station (src/host/twinax/wsc/tn5250_bridge.hpp).
+    // How the line reaches a host (app/attachments.hpp). Every controller
+    // built now or by a later connect gets the same context.
     bridge_variant_ = std::make_shared<std::atomic<const ModelVariant*>>(&model_->variant_for(cfg_.terminal));
     auto bridge_variant = bridge_variant_;
+    AttachmentContext ctx;
+    ctx.variant = [bridge_variant] { return bridge_variant->load(); };
     // The front end's TLS trust handler (HostLink::set_tls_trust_handler)
-    // reaches each new bridge through the broker.
-    auto trust = std::make_shared<TlsTrustBroker>();
+    // reaches each new controller through the broker.
+    ctx.trust = std::make_shared<TlsTrustBroker>();
     // A controller says when a printer station has printed a host's job.
     // Station N is the profile's session N + 1 (config/profile.hpp).
-    PrintJobEnd job_end = [this](unsigned station) {
+    ctx.print_job_end = [this](unsigned station) {
         if (host_printer_) host_printer_->end_of_job(format("Session %u", station + 1));
     };
-    Tn5250HostFactory bridge = [bridge_variant, trust, job_end](const TwinaxConfig& tw, const TelnetConfig& tn,
-                                                                std::string& err) {
-        wsc::BridgeOptions bo;
-        bo.terminal_type = bridge_variant->load()->tn5250_type;
-        bo.tls_trust = trust->for_new_bridge();
-        bo.print_job_end = job_end;
-        return wsc::make_tn5250_bridge(tw, tn, std::move(bo), err);
-    };
-    CoaxHostFactory coax = [bridge_variant, trust](const TelnetConfig& tn,
-                                                   std::string& err) -> std::unique_ptr<CoaxHost> {
-        err = tn.validate();
-        if (!err.empty()) return nullptr;
-        if (!tn.configured()) {
-            err = "the coax controller needs a TN3270 host name";
-            return nullptr;
-        }
-        // The variant's type (a monochrome 3472 is a 3278, a colour 3483 a
-        // 3279) unless the configuration names one.
-        auto ask = trust->for_new_bridge();
-        // The controller identifies the terminal before creating a session.
-        CutController::ClientFactory make = [ask](const TelnetConfig& cfg, int rows, int cols) {
-            auto session = std::make_unique<tn3270::Client>(cfg, nullptr, rows, cols);
-            if (ask) session->set_tls_trust_handler(ask);
-            return session;
-        };
-        return std::make_unique<CutController>(std::move(make), tn, SessionCycleOptions(),
-                                               bridge_variant->load()->tn5250_type);
-    };
-    // The controller for the model's line.
-    std::unique_ptr<LineHost> host;
-    if (info.line == LineKind::Twinax) {
-        host = make_twinax_host(local_controller_stations(cfg_.twinax, info), cfg_.tn5250, error, bridge, job_end);
-        if (!host) return fail(error);
-    } else if (info.line == LineKind::Coax && cfg_.twinax.host == TwinaxHostKind::Tn5250) {
-        // A host given at start-up: the CUT controller with a TN3270 session.
-        host = coax(cfg_.tn5250, error);
-        if (!host) return fail(error);
-    } else if (cfg_.twinax.host != TwinaxHostKind::None) {
-        return fail(std::string("there is no controller for ") + line_kind_name(info.line) + " terminals in this build");
-    } else {
-        host = make_null_line_host(info.line);
-    }
-    if (cfg_.twinax.host == TwinaxHostKind::Tn5250)
+    const Attachment* attachment = resolve_attachment(cfg_.attachment, info.line, error);
+    std::unique_ptr<LineHost> host = attachment ? attachment->make(cfg_, info, ctx, error) : nullptr;
+    if (!host) return fail(error);
+    if (attachment->scope == AttachmentScope::Session && info.line == LineKind::Twinax)
         for (const StationConfig& st : cfg_.twinax.effective_stations())
             if (st.type != StationType::Printer)
                 LOG_INFO("tn5250", "station %u: terminal type %s", st.address,
@@ -361,9 +326,7 @@ bool Application::build_machine() {
 
     emu_ = std::make_unique<Emulator>(std::move(machine));
     emu_->set_speed_percent(cfg_.speed_percent);
-    host_link_ = std::make_unique<HostLink>(*emu_, cfg_, info.max_sessions(), int(info.max_printer_sessions()),
-                                            std::move(bridge), trust);
-    host_link_->set_coax_factory(std::move(coax));
+    host_link_ = std::make_unique<HostLink>(*emu_, cfg_, info, std::move(ctx));
     AppTooling* tooling = tooling_.get();
     if (tooling) emu_->set_stop_callback([tooling](const StopEvent& ev) { tooling->on_stop(ev); });
     emu_->start();
@@ -420,6 +383,7 @@ int Application::finish() {
         tooling_->shutdown();
     }
     if (emu_) emu_->shutdown();
+    if (audio_out_) audio_out_->stop();
     return exit_code_;
 }
 
@@ -451,6 +415,7 @@ void Application::power_off() {
     emu_->with_machine([](Machine& m) {
         if (m.line_host()) m.line_host()->terminal_reset();
     });
+    if (sound_) sound_->silence();   // an alarm sounding when it went off
 }
 
 void Application::reset() {
@@ -558,6 +523,7 @@ bool Application::rebuild(const Model& model, const TerminalOptions& options, st
     machine->reset();
     std::unique_ptr<Machine> old = emu_->replace_machine(std::move(machine));
     old.reset();
+    if (sound_) sound_->silence();   // an alarm the old machine left on
     cfg_.terminal = options;
     // The options name the variant and phosphor that were built.
     const ModelVariant& variant = model.variant_for(options);
@@ -570,7 +536,7 @@ bool Application::rebuild(const Model& model, const TerminalOptions& options, st
         // apply to the next connection.
         model_ = &model;
         cfg_.model = model.info().name;
-        host_link_->set_model(model.info().name, model.info().max_sessions(), int(model.info().max_printer_sessions()));
+        host_link_->set_model(model.info());
     }
     LOG_INFO("machine", "rebuilt as IBM %s with display %s; power on", variant.id.c_str(),
              tube_name(model, cfg_.terminal).c_str());
@@ -613,6 +579,14 @@ void Application::set_speed_percent(unsigned pct) {
 void Application::set_crt(const CrtParams& crt) {
     cfg_.crt = crt.enabled;
     cfg_.crt_beam = crt.beam_sigma;
+}
+
+void Application::set_sound(bool on) {
+    cfg_.sound = on;
+    if (sound_) sound_->set_enabled(on);
+    if (!audio_out_) return;
+    if (on) audio_out_->start();
+    else audio_out_->stop();
 }
 
 } // namespace em34xx

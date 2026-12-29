@@ -54,8 +54,7 @@ void absent_option(Machine& m, const char* name, uint32_t base, uint32_t size) {
     m.bus().map_mmio(name, base, size, &d);
 }
 
-SystemGateArray& system_gate_array(Machine& m, uint64_t clock_hz, uint8_t straps, unsigned link_channels,
-                                   bool alarm) {
+SystemGateArray& system_gate_array(Machine& m, uint64_t clock_hz, uint8_t straps, unsigned link_channels) {
     const TerminalOptions& opt = m.options();
     uint8_t id1 = 0xBF, id2 = 0xBF;
     std::string error;
@@ -71,7 +70,7 @@ SystemGateArray& system_gate_array(Machine& m, uint64_t clock_hz, uint8_t straps
 
     SystemGateArray& sys = m.add_device<SystemGateArray>(clock_hz, straps, link_channels, std::move(kbd));
     m.bus().map_mmio("system", SystemGateArray::kBase, SystemGateArray::kSize, &sys);
-    if (alarm) sys.set_audio(&m.audio());
+    sys.set_audio(&m.audio());
     sys.set_parallel(&m.parallel());
     m.bus().set_interrupt_controller(&sys.interrupts());
     m.set_keyboard(kbd_ptr);
@@ -123,10 +122,21 @@ DisplayController& display_controller(Machine& m, SystemGateArray& sys, I2cBus& 
     return disp;
 }
 
-AuxPort& aux_port(Machine& m, SystemGateArray& sys, DisplayController& display) {
-    AuxPort& aux = m.add_device<AuxPort>();
+AuxPort& aux_port(Machine& m, SystemGateArray& sys, DisplayController& display, uint64_t clock_hz) {
+    AuxPort& aux = m.add_device<AuxPort>(clock_hz);
     aux.connect(&sys.interrupts());
+    const std::string& device = m.options().pointing_device;
+    if (device == "mouse") {
+        aux.attach_mouse(true);
+        m.set_pointer(&aux);
+    } else if (device != "none" && !device.empty()) {
+        throw std::runtime_error("unknown pointing device '" + device + "' (none, mouse)");
+    }
     display.set_aux_port(&aux);
+    aux.set_screen_cells([&display]() {
+        const DisplayController::Geometry g = display.geometry();
+        return ScreenCells{g.cols, g.rows, g.rows + g.status_rows};
+    });
     return aux;
 }
 

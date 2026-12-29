@@ -191,6 +191,49 @@ TEST_CASE("application: another variant rebuilds and power-cycles; new sessions 
     CHECK_FALSE(app.emulator().with_machine([](Machine& m) { return m.tube().colour; }));
 }
 
+TEST_CASE("model: only a 3486 or 3487 takes a mouse") {
+    for (const Model* m : all_models()) {
+        const std::string name = m->info().name;
+        const bool port = name == "3486" || name == "3487";
+        CHECK_MESSAGE(pointing_device_error(m->info(), "mouse").empty() == port, name);
+        CHECK(pointing_device_error(m->info(), "none").empty());
+        CHECK(pointing_device_error(m->info(), "").empty());
+    }
+    const Model* m3487 = find_model("3487");
+    REQUIRE(m3487);
+    CHECK_FALSE(pointing_device_error(m3487->info(), "light-pen").empty());
+}
+
+TEST_CASE("application: --mouse with a model that takes no mouse does not start") {
+    // Refused before any ROM is read, so this needs no ROM images.
+    for (const char* model : {"3477", "3477-FC", "3472", "3483"}) {
+        Application app{std::make_unique<StubFrontend>(), nullptr};
+        std::vector<std::string> args = {"em34xx", "--model", model, "--rom-dir", "/nonexistent",
+                                         "--mouse", "--log", "error"};
+        std::vector<char*> argv;
+        for (std::string& a : args) argv.push_back(&a[0]);
+        argv.push_back(nullptr);
+        CHECK_FALSE(app.start(int(args.size()), argv.data()));
+        CHECK_MESSAGE(app.last_error().find("has no pointing-device port") != std::string::npos, model);
+        CHECK_MESSAGE(app.last_error().find("3486 or 3487") != std::string::npos, app.last_error());
+        app.finish();
+    }
+}
+
+TEST_CASE("application: a running terminal cannot switch to a model that takes no mouse") {
+    if (!roms_present()) return;   // the ROM images are never committed
+    RunningApp r("green");
+    REQUIRE(r.ok);
+    Application& app = r.app;
+    TerminalOptions options = app.config().terminal;
+    options.pointing_device = "mouse";
+    std::string error;
+    CHECK_FALSE(app.rebuild_machine(options, error));
+    CHECK(error.find("has no pointing-device port") != std::string::npos);
+    CHECK(app.variant().id == "3477-FG");   // the old machine runs on
+    CHECK(app.emulator().with_machine([](Machine& m) { return m.pointer() == nullptr; }));
+}
+
 TEST_CASE("application: connect after a power cycle resets the terminal, then connects") {
     if (!roms_present()) return;
     RunningApp r("green");

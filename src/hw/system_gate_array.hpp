@@ -140,7 +140,7 @@ public:
     GateArrayInterrupts& interrupts() { return ic_; }
     KeyboardInterface& keyboard_interface() { return *kbd_; }
     void set_twinax_port(LinkRegisterPort* p) { twinax_ = p; }   // hook for the link device
-    void set_audio(AudioSink* a) { audio_ = a; }                   // alarm tone and speaker gate
+    void set_audio(AudioSink* a) { audio_ = a; }                   // alarm, clicks and speaker gate
     void set_parallel(ParallelDevice* p) { parallel_ = p; }        // printer port (20030-20031)
     uint8_t straps() const { return straps_; }
     bool tone_on() const { return (status_latch_ & 0x80) != 0; }

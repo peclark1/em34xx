@@ -95,6 +95,27 @@ struct HostKeyEvent {
     bool cancel_tap = false;   // a forced release must not invoke a tap action
 };
 
+// A pointing device the user moves: relative movement in device counts (dy
+// positive = towards the user) and the buttons held (bit 0 left, bit 1
+// right, bit 2 middle).
+class PointerSink {
+public:
+    virtual ~PointerSink() = default;
+    // Relative movement (counts; dy positive down) and the buttons
+    // (1 left, 2 right, 4 middle).
+    virtual void pointer_event(int dx, int dy, unsigned buttons) = 0;
+    // Absolute: the host's pointer is over the screen at fx, fy, fractions
+    // [0, 1) of the display raster's width and height (the picture without
+    // the tube's border). The terminal's pointer is moved there.
+    virtual void pointer_at(double fx, double fy, unsigned buttons) {
+        (void)fx;
+        (void)fy;
+        pointer_event(0, 0, buttons);
+    }
+    // The host's pointer left the screen.
+    virtual void pointer_left() {}
+};
+
 class KeyboardSink {
 public:
     virtual ~KeyboardSink() = default;
@@ -131,29 +152,44 @@ public:
     }
 };
 
-// Sound output of a terminal. Devices report what their hardware does; a
-// front end's sink turns it into host audio. Calls come from the emulation
-// thread with the machine lock held: a sink must not block (queue the event
-// for the audio thread).
+// Sound of a terminal, as its devices report it. Levels are the value the
+// firmware writes for the sound's loudness (0-127, 0 = silent; the
+// terminal's Setup volume settings choose it). Calls come from the
+// emulation thread with the machine lock held: a sink must not block.
 class AudioSink {
 public:
     virtual ~AudioSink() = default;
-    // A continuous tone (the alarm) starts or stops. frequency_hz is the
-    // pitch the hardware is set to, or 0 while that is not known (the sink
-    // then uses a default pitch).
-    virtual void tone(bool on, double frequency_hz) = 0;
-    // The firmware drives the speaker directly (a gate bit); short pulses
-    // of it are clicks.
+    // The alarm starts or stops, or its level changes while it sounds.
+    virtual void tone(bool on, unsigned level) = 0;
+    // The firmware drives the speaker directly (a gate bit).
     virtual void speaker(bool on) = 0;
-    // One keyboard click, for hardware that has a dedicated clicker.
-    virtual void click() = 0;
+    // One keyboard click.
+    virtual void click(unsigned level) = 0;
 };
 
 class NullAudioSink : public AudioSink {
 public:
-    void tone(bool, double) override {}
+    void tone(bool, unsigned) override {}
     void speaker(bool) override {}
-    void click() override {}
+    void click(unsigned) override {}
+};
+
+// A sound event with the terminal's own time: microseconds of emulated
+// time since the machine was built, so its length does not depend on how
+// the host schedules the emulation thread.
+struct SoundEvent {
+    enum class Kind : uint8_t { ToneOn, ToneOff, Click };
+    Kind kind = Kind::ToneOff;
+    uint8_t level = 0;
+    uint64_t time_us = 0;
+};
+
+// Where a machine's sound goes (sound/piezo.hpp). Same thread rules as
+// AudioSink.
+class SoundOutput {
+public:
+    virtual ~SoundOutput() = default;
+    virtual void sound(const SoundEvent& e) = 0;
 };
 
 // The status lines of a parallel (Centronics) printer port, by what they

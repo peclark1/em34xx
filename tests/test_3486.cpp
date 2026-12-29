@@ -11,11 +11,15 @@
 #include "hw/system_gate_array.hpp"
 #include "hw/twinax_engine.hpp"
 #include "models/board_3477.hpp"
+#include "input/ps2_mouse.hpp"
+#include "machine/machine.hpp"
 #include "models/model.hpp"
+#include "util/strings.hpp"
 
 #include <doctest/doctest.h>
 
 #include <initializer_list>
+#include <vector>
 #include <memory>
 #include <string>
 #include <utility>
@@ -48,11 +52,11 @@ TEST_CASE("3486 second serial port: manual-clock wrap and its interrupt") {
         aux.write(2, 0xFF);
         aux.write(0, byte);
         for (int clock = 0; clock < 11; ++clock) {
-            CHECK((aux.read(1) & 0x40) == 0);
+            CHECK((aux.read(1) & 0x04) == 0);
             aux.write(1, 0x01);
             aux.write(1, 0x03);
         }
-        CHECK((aux.read(1) & 0x40) != 0);   // byte received
+        CHECK((aux.read(1) & 0x04) != 0);   // byte received
         CHECK(aux.read(0) == byte);
         // AB has five ones, 54 three: the odd-parity bit is 0 for both...
         CHECK((aux.read(1) & 0x01) == 0);
@@ -63,7 +67,7 @@ TEST_CASE("3486 second serial port: manual-clock wrap and its interrupt") {
         CHECK(ic.acknowledge() == 0x0E);
         aux.write(2, 0xFF);
         CHECK_FALSE(ic.line(Src::Aux));
-        CHECK((aux.read(1) & 0x40) == 0);
+        CHECK((aux.read(1) & 0x04) == 0);
         sys->mmio_write8(0x07, 0x00);
     }
     // ...and 1 for a byte with an even number of ones.
@@ -72,13 +76,13 @@ TEST_CASE("3486 second serial port: manual-clock wrap and its interrupt") {
         aux.write(1, 0x01);
         aux.write(1, 0x03);
     }
-    CHECK((aux.read(1) & 0x41) == 0x41);
+    CHECK((aux.read(1) & 0x05) == 0x05);
 
     // A byte sent with the line released goes nowhere: no device.
     aux.write(2, 0xFF);
     aux.write(0, 0xFF);
     aux.write(1, 0x02);
-    CHECK((aux.read(1) & 0x40) == 0);
+    CHECK((aux.read(1) & 0x04) == 0);
     CHECK_FALSE(ic.line(Src::Aux));
 }
 
@@ -483,4 +487,257 @@ TEST_CASE("3486 colour unit: the alignment stand-in marks EEPROM byte 30 once th
     install_monitor_alignment_shim(old, [&cycles] { ++cycles; });
     CHECK(old.byte(0x30) == 0xAA);
     CHECK(cycles == 1);             // marked before its power-on: none needed
+}
+
+TEST_CASE("PS/2 mouse: reset, identification and movement packets") {
+    Ps2Mouse m;
+    m.power_on();
+    auto take = [&m]() {
+        std::string s;
+        while (m.has_output()) s += format("%02X ", m.read_output());
+        return s;
+    };
+    CHECK(take() == "AA 00 ");
+    m.host_write(0xFF);
+    CHECK(take() == "FA AA 00 ");
+    m.host_write(0xF2);
+    CHECK(take() == "FA 00 ");
+    m.host_write(0xF3);
+    m.host_write(0x28);
+    m.host_write(0xE8);
+    m.host_write(0x03);
+    CHECK(take() == "FA FA FA FA ");
+    m.host_write(0xE9);
+    CHECK(take() == "FA 00 03 28 ");
+    m.host_write(0x00);              // not a command
+    CHECK(take() == "FE ");
+
+    // Nothing is reported until the host enables it.
+    m.move(5, 5, 0);
+    CHECK_FALSE(m.sample());
+    CHECK_FALSE(m.has_output());
+    m.host_write(0xF4);
+    CHECK(take() == "FA ");
+    m.move(3, -2, 0);                // right and away from the user (up)
+    CHECK_FALSE(m.has_output());     // reported at the next sample
+    CHECK(m.sample());
+    CHECK(take() == "08 03 02 ");
+    m.move(-3, 2, Ps2Mouse::kLeft);  // left and down, button held
+    m.sample();
+    CHECK(take() == "39 FD FE ");
+    m.move(0, 0, 0);                 // release
+    m.sample();
+    CHECK(take() == "08 00 00 ");
+    m.move(0, 0, 0);                 // no change, no packet
+    CHECK_FALSE(m.sample());
+    CHECK_FALSE(m.has_output());
+
+    // Movement within a sample period adds up into one report.
+    m.move(2, 1, 0);
+    m.move(3, 1, 0);
+    m.move(1, 1, 0);
+    m.sample();
+    CHECK(take() == "28 06 FD ");
+    // More than 255 counts: the rest goes in the next report.
+    m.move(300, 0, 0);
+    m.sample();
+    CHECK(take() == "08 FF 00 ");
+    m.sample();
+    CHECK(take() == "08 2D 00 ");
+
+    // A click within one period: the press goes out as soon as the release
+    // comes, so neither is lost.
+    m.move(0, 0, Ps2Mouse::kLeft);
+    m.move(0, 0, 0);
+    CHECK(take() == "09 00 00 ");
+    m.sample();
+    CHECK(take() == "08 00 00 ");
+
+    // jump: in place of movement not yet reported, a packet per sample, and
+    // not merged with movement that comes after it.
+    m.move(50, 0, 0);
+    m.jump(-300, -10);
+    CHECK_FALSE(m.has_output());
+    m.move(4, 0, 0);
+    m.sample();
+    CHECK(take() == "18 01 0A ");   // -255 left, 10 up
+    m.sample();
+    CHECK(take() == "18 D3 00 ");   // -45
+    m.sample();
+    CHECK(take() == "08 04 00 ");   // then the movement after it
+    CHECK_FALSE(m.sample());
+}
+
+TEST_CASE("pointer follower: home, then the difference; counts per cell") {
+    PointerFollower f;
+    const ScreenCells s{80, 24, 25};
+    PointerFollower::Step st;
+    // Column 10, row 5 (middles of the cells).
+    REQUIRE(f.follow(10.5 / 80, 5.5 / 25, s, st));
+    CHECK(st.home);
+    CHECK(st.home_dx == -(79 * 6 + 256));
+    CHECK(st.home_dy == -(23 * 9 + 256));
+    CHECK(st.dx == 63);   // 10.5 columns x 6 counts
+    CHECK(st.dy == 49);   // 5.5 rows x 9 counts
+    // Then only the difference.
+    REQUIRE(f.follow(12.5 / 80, 5.5 / 25, s, st));
+    CHECK_FALSE(st.home);
+    CHECK(st.dx == 12);
+    CHECK(st.dy == 0);
+    // The status row and beyond the last column: clamped, as the firmware
+    // clamps (last column 474, last main row 207).
+    REQUIRE(f.follow(0.9999, 24.5 / 25, s, st));
+    CHECK(st.dx == 474 - 75);
+    CHECK(st.dy == 207 - 49);
+    // Away from the screen and back: homed again.
+    f.lost();
+    REQUIRE(f.follow(0.0, 0.0, s, st));
+    CHECK(st.home);
+    CHECK(st.dx == 0);
+    CHECK(st.dy == 0);
+    // Parked: pushed past the bottom right clamp, then back over the screen
+    // with one movement from there, no homing (nothing drawn at the top left).
+    REQUIRE(f.park(s, st));
+    CHECK(st.home);
+    CHECK(st.home_dx == 474 + 256);
+    CHECK(st.home_dy == 207 + 256);
+    REQUIRE(f.follow(10.5 / 80, 5.5 / 25, s, st));
+    CHECK_FALSE(st.home);
+    CHECK(st.dx == 63 - 474);
+    CHECK(st.dy == 49 - 207);
+    // Another screen size: homed again.
+    REQUIRE(f.follow(0.0, 0.0, ScreenCells{132, 27, 28}, st));
+    CHECK(st.home);
+    // No size known: nothing to do.
+    CHECK_FALSE(f.follow(0.5, 0.5, ScreenCells{}, st));
+}
+
+TEST_CASE("3486 second serial port with a mouse: bytes both ways, a held line abandons a byte") {
+    auto sys = make_system();
+    GateArrayInterrupts& ic = sys->interrupts();
+    ic.set_three_channel_layout();
+    AuxPort aux(kClock);
+    aux.connect(&ic);
+    aux.attach_mouse(true);
+    aux.reset();
+    sys->mmio_write8(0x07, 0x02);
+    auto run = [&aux](unsigned us) { aux.tick(kClock / 1000000 * us); };
+    auto receive = [&]() {
+        for (int i = 0; i < 50 && !(aux.read(1) & 0x04); ++i) run(100);
+        REQUIRE((aux.read(1) & 0x04) != 0);
+        CHECK(ic.acknowledge() == 0x0E);
+        const uint8_t b = aux.read(0);
+        aux.write(1, 0x03);
+        aux.write(2, 0x00);
+        aux.write(1, 0x02);
+        return b;
+    };
+    // Power-on report once the line is released.
+    aux.write(1, 0x02);
+    CHECK(receive() == 0xAA);
+    CHECK(receive() == 0x00);
+
+    // A byte the host starts and then takes back never arrives.
+    aux.write(1, 0x03);
+    aux.write(0, 0x00);
+    aux.write(1, 0x02);
+    CHECK((aux.read(1) & 0x02) != 0);   // busy
+    aux.write(1, 0x03);
+    CHECK((aux.read(1) & 0x02) == 0);
+    run(3000);
+    CHECK_FALSE(aux.mouse().has_output());
+
+    // A command gets through: transmit-complete interrupt, then the answer.
+    aux.write(2, 0x00);
+    aux.write(0, 0xF4);
+    aux.write(1, 0x02);
+    run(1100);
+    CHECK(ic.line(Src::Aux));           // end of transmission
+    CHECK((aux.read(1) & 0x04) == 0);
+    aux.write(1, 0x03);
+    aux.write(2, 0x00);
+    aux.write(1, 0x02);
+    CHECK(receive() == 0xFA);
+    aux.pointer_event(2, 0, 0);
+    run(10000);   // the mouse's next report: 100 a second until the host sets a rate
+    CHECK(receive() == 0x08);
+    CHECK(receive() == 0x02);
+    CHECK(receive() == 0x00);
+}
+
+TEST_CASE("3486 second serial port: the pointer goes to the host's once the firmware takes movement") {
+    AuxPort aux(kClock);
+    aux.attach_mouse(true);
+    aux.set_screen_cells([] { return ScreenCells{80, 24, 25}; });
+    aux.reset();   // the line stays held: the mouse's bytes wait in its queue
+    Ps2Mouse& m = aux.mouse();
+    auto drain = [&m]() { while (m.has_output()) m.read_output(); };
+    // Total movement of the packets queued, dy positive down (host sense).
+    auto moved = [&m](int& dx, int& dy) {
+        dx = dy = 0;
+        while (m.has_output()) {
+            const uint8_t b0 = m.read_output();
+            REQUIRE(m.has_output());
+            const int x = m.read_output();
+            REQUIRE(m.has_output());
+            const int y = m.read_output();
+            dx += x - ((b0 & 0x10) ? 256 : 0);
+            dy -= y - ((b0 & 0x20) ? 256 : 0);
+        }
+    };
+    auto run_ms = [&aux](unsigned ms) {
+        for (unsigned i = 0; i < ms; ++i) aux.tick(kClock / 1000);
+    };
+    drain();   // AA 00
+
+    // The host's pointer is over the screen while the terminal boots.
+    aux.pointer_at(10.5 / 80, 5.5 / 25, 0);
+    run_ms(100);
+    m.host_write(0xF4);   // the firmware enables reporting
+    drain();              // FA
+    // For a while after that the firmware takes no movement: none is sent.
+    run_ms(1500);
+    CHECK_FALSE(m.has_output());
+    // Then the pointer is homed and moved to the cell under the host's,
+    // without the host's pointer moving again.
+    run_ms(1500);
+    int dx = 0, dy = 0;
+    moved(dx, dy);
+    CHECK(dx == -(474 + 256) + 63);
+    CHECK(dy == -(207 + 256) + 49);
+
+    // The firmware resets the mouse while the host's pointer stays over the
+    // screen: once reporting is back and settled, the pointer goes back.
+    m.host_write(0xFF);
+    run_ms(50);
+    m.host_write(0xF4);
+    drain();
+    run_ms(3000);
+    moved(dx, dy);
+    CHECK(dx == -(474 + 256) + 63);
+    CHECK(dy == -(207 + 256) + 49);
+}
+
+TEST_CASE("3487: the alarm latch 20010 reaches the machine's sound, as on the 3477") {
+    struct Recorder : SoundOutput {
+        std::vector<SoundEvent::Kind> kinds;
+        void sound(const SoundEvent& e) override { kinds.push_back(e.kind); }
+    } rec;
+    const Model* model = find_model("3487");
+    REQUIRE(model);
+    Machine m(model->info());
+    // A blank image: the board is built and the latch written by hand; the
+    // CPU never runs.
+    std::vector<LoadedRom> roms(1);
+    roms[0].spec = model->info().roms[0];
+    roms[0].data.assign(roms[0].spec.size, 0xFF);
+    model->build(m, roms);
+    m.set_sound_output(&rec);
+    m.bus().mem_write8(0x20010, 0x9B);   // as POST: on, level 1B
+    m.bus().mem_write8(0x20010, 0x00);
+    m.bus().mem_write8(0x20010, 0x1F);   // a click at level 1F
+    m.bus().mem_write8(0x20011, 0x04);
+    using K = SoundEvent::Kind;
+    const std::vector<K> want = {K::ToneOn, K::ToneOff, K::Click};
+    CHECK(rec.kinds == want);
 }

@@ -10,6 +10,7 @@
 
 #include "models/board_3477.hpp"
 #include "models/model.hpp"
+#include "util/strings.hpp"
 #include <doctest/doctest.h>
 
 #include <cstdio>
@@ -271,22 +272,32 @@ TEST_CASE("3477 timer runs at 50 Hz") {
     CHECK(ticks == 50);
 }
 
-TEST_CASE("3477 alarm tone and speaker gate reach the audio sink") {
+TEST_CASE("3477 alarm, clicks and speaker gate reach the audio sink") {
     struct Recorder : AudioSink {
         std::vector<std::string> events;
-        void tone(bool on, double hz) override { events.push_back(std::string("tone ") + (on ? "on " : "off ") + std::to_string(int(hz))); }
+        void tone(bool on, unsigned level) override {
+            events.push_back(format("tone %s %02X", on ? "on" : "off", level));
+        }
         void speaker(bool on) override { events.push_back(on ? "speaker on" : "speaker off"); }
-        void click() override { events.push_back("click"); }
+        void click(unsigned level) override { events.push_back(format("click %02X", level)); }
     } rec;
     Sys s;
     s.sys->set_audio(&rec);
-    s.w(0x20010, 0x85);   // tone on
-    s.w(0x20010, 0x86);   // setting change only: no event
+    s.w(0x20010, 0x85);   // alarm on at level 05
+    s.w(0x20010, 0x85);   // the same again: no event
+    s.w(0x20010, 0x9F);   // a new level while it sounds
     s.w(0x20015, 0x02);   // speaker gate on
     s.w(0x20015, 0x00);
     s.w(0x20010, 0x80);
-    s.sys->reset();       // tone still on: reset turns it off
-    const std::vector<std::string> want = {"tone on 0", "speaker on", "speaker off", "tone off 0"};
+    s.sys->reset();       // alarm still on: reset turns it off
+    // A click: its level in 20010 with bit 7 clear, then 04 in 20011, which
+    // is never cleared: each such write is a click.
+    s.w(0x20010, 0x1F);
+    s.w(0x20011, 0x04);
+    s.w(0x20011, 0x04);
+    s.w(0x20011, 0x00);
+    const std::vector<std::string> want = {"tone on 05", "tone on 1F", "speaker on", "speaker off",
+                                           "tone on 00", "tone off 00", "click 1F", "click 1F"};
     CHECK(rec.events == want);
 }
 

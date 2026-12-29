@@ -22,6 +22,12 @@ IDB_TOOLBAR32 BITMAP "res/toolbar32.bmp"
 IDB_STATUS16 BITMAP "res/status16.bmp"
 IDB_STATUS24 BITMAP "res/status24.bmp"
 IDB_STATUS32 BITMAP "res/status32.bmp"
+IDB_TOOLBAR16_DARK BITMAP "res/toolbar16-dark.bmp"
+IDB_TOOLBAR24_DARK BITMAP "res/toolbar24-dark.bmp"
+IDB_TOOLBAR32_DARK BITMAP "res/toolbar32-dark.bmp"
+IDB_STATUS16_DARK BITMAP "res/status16-dark.bmp"
+IDB_STATUS24_DARK BITMAP "res/status24-dark.bmp"
+IDB_STATUS32_DARK BITMAP "res/status32-dark.bmp"
 
 // --- Menu ---------------------------------------------------------------------
 IDR_MAINMENU MENU
@@ -42,6 +48,7 @@ BEGIN
     BEGIN
         MENUITEM "&Copy\tCtrl+Shift+C",                  ID_EDIT_COPY
         MENUITEM "Copy &Screen",                        ID_EDIT_COPY_SCREEN
+        MENUITEM "Copy Screen as &Image",               ID_EDIT_COPY_IMAGE
         MENUITEM "Select &All\tCtrl+Shift+A",             ID_EDIT_SELECT_ALL
         MENUITEM "&Paste\tCtrl+Shift+V",                 ID_EDIT_PASTE
         MENUITEM "Paste Fields",                         ID_EDIT_PASTE_FIELDS
@@ -120,7 +127,7 @@ BEGIN
     DEFPUSHBUTTON   "Close", IDOK, 313, 201, 60, 14
 END
 
-IDD_SETTINGS DIALOGEX 0, 0, 280, 202
+IDD_SETTINGS DIALOGEX 0, 0, 280, 236
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Settings"
 FONT 8, "MS Shell Dlg", 400, 0, 1
@@ -135,12 +142,14 @@ BEGIN
     GROUPBOX        "Display", -1, 7, 89, 266, 30
     LTEXT           "Screen &burn-in:", -1, 15, 103, 62, 8
     COMBOBOX        IDC_SET_BURN, 80, 101, 110, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    GROUPBOX        "Files", -1, 7, 123, 266, 54
-    LTEXT           "", IDC_SET_FOLDER, 15, 135, 252, 16
-    PUSHBUTTON      "&ROM Images...", IDC_SET_ROMS, 15, 155, 80, 14
-    PUSHBUTTON      "Open .em34xx files with &em34xxw...", IDC_SET_ASSOC, 101, 155, 140, 14
-    DEFPUSHBUTTON   "OK", IDOK, 159, 181, 54, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 219, 181, 54, 14
+    GROUPBOX        "Sound", -1, 7, 123, 266, 30
+    AUTOCHECKBOX    "Enable &sound", IDC_SET_SOUND, 15, 137, 200, 10
+    GROUPBOX        "Files", -1, 7, 157, 266, 54
+    LTEXT           "", IDC_SET_FOLDER, 15, 169, 252, 16
+    PUSHBUTTON      "&ROM Images...", IDC_SET_ROMS, 15, 189, 80, 14
+    PUSHBUTTON      "Open .em34xx files with &em34xxw...", IDC_SET_ASSOC, 101, 189, 140, 14
+    DEFPUSHBUTTON   "OK", IDOK, 159, 215, 54, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 219, 215, 54, 14
 END
 
 IDD_PROFILES DIALOGEX 0, 0, 260, 170
@@ -170,44 +179,48 @@ BEGIN
     PUSHBUTTON      "Cancel", IDCANCEL, 159, 45, 54, 14
 END
 
-IDD_PROFILE DIALOGEX 0, 0, 290, 238
+IDD_PROFILE DIALOGEX 0, 0, 290, 189
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Connection Profile"
 FONT 8, "MS Shell Dlg", 400, 0, 1
 BEGIN
-    GROUPBOX        "Terminal", -1, 7, 7, 276, 46
+    GROUPBOX        "Terminal", -1, 7, 7, 276, 60
     LTEXT           "&Terminal type:", -1, 15, 21, 52, 8
     COMBOBOX        IDC_PE_MODEL, 72, 19, 160, 80, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
     LTEXT           "C&RT type:", -1, 15, 37, 52, 8
     COMBOBOX        IDC_PE_SUBTYPE, 72, 35, 120, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     AUTOCHECKBOX    "Scan &lines", IDC_PE_CRT, 200, 36, 76, 10
+    // A mouse on the pointing-device port (Profile::pointing_device),
+    // enabled for a terminal type that has the port.
+    AUTOCHECKBOX    "Enable &mouse support", IDC_PE_MOUSE, 72, 51, 200, 10
+    // One protocol for the whole terminal (app/attachments.hpp).
+    LTEXT           "Pr&otocol:", -1, 15, 74, 52, 8
+    COMBOBOX        IDC_PE_PROTOCOL, 72, 72, 120, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     // One tab per session of the terminal (ModelInfo::sessions); the page
     // on it (IDD_PROFILE_SESSION) shows the selected one.
-    CONTROL         "", IDC_PE_SESSIONS, "SysTabControl32", WS_TABSTOP | WS_CLIPSIBLINGS, 7, 58, 276, 54
-    GROUPBOX        "TLS", -1, 7, 116, 276, 54
-    LTEXT           "", IDC_PE_TLS_SUMMARY, 15, 130, 260, 18
-    PUSHBUTTON      "TLS S&ettings...", IDC_PE_TLS_SETTINGS, 199, 150, 76, 14
-    GROUPBOX        "Printing", -1, 7, 174, 276, 38
-    PUSHBUTTON      "&Printer Settings...", IDC_PE_PRINTER_SETTINGS, 199, 188, 76, 14
-    DEFPUSHBUTTON   "Connect", IDOK, 169, 218, 54, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 229, 218, 54, 14
+    CONTROL         "", IDC_PE_SESSIONS, "SysTabControl32", WS_TABSTOP | WS_CLIPSIBLINGS, 7, 90, 276, 73
+    DEFPUSHBUTTON   "Connect", IDOK, 169, 169, 54, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 229, 169, 54, 14
 END
 
 // The fields of one session, a page on the profile editor's session tabs
-// (placed in the tab's display area; coordinates relative to it).
-IDD_PROFILE_SESSION DIALOGEX 0, 0, 268, 38
+// (placed in the tab's display area; coordinates relative to it). The
+// fields the protocol does not use are hidden (win32_dialogs.cpp).
+IDD_PROFILE_SESSION DIALOGEX 0, 0, 268, 57
 STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD
 EXSTYLE WS_EX_CONTROLPARENT
 FONT 8, "MS Shell Dlg", 400, 0, 1
 BEGIN
-    LTEXT           "&Host:", -1, 4, 6, 30, 8
+    LTEXT           "&Host:", IDC_PE_HOST_LABEL, 4, 6, 30, 8
     EDITTEXT        IDC_PE_HOST1, 39, 4, 150, 13, ES_AUTOHSCROLL
-    LTEXT           "Port:", -1, 197, 6, 20, 8
+    LTEXT           "Port:", IDC_PE_PORT_LABEL, 197, 6, 20, 8
     EDITTEXT        IDC_PE_PORT1, 221, 4, 42, 13, ES_NUMBER
-    LTEXT           "De&vice:", -1, 4, 22, 30, 8
+    LTEXT           "De&vice:", IDC_PE_DEV_LABEL, 4, 22, 30, 8
     EDITTEXT        IDC_PE_DEV1, 39, 20, 80, 13, ES_AUTOHSCROLL | ES_UPPERCASE
-    LTEXT           "(optional)", -1, 125, 22, 50, 8
+    LTEXT           "(optional)", IDC_PE_DEV_HINT, 125, 22, 50, 8
     AUTOCHECKBOX    "Use TL&S", IDC_PE_TLS1, 197, 21, 66, 10
+    PUSHBUTTON      "TLS S&ettings...", IDC_PE_TLS_SETTINGS, 107, 38, 76, 14
+    PUSHBUTTON      "&Printer Settings...", IDC_PE_PRINTER_SETTINGS, 187, 38, 76, 14
 END
 
 IDD_TLS DIALOGEX 0, 0, 300, 220
@@ -278,20 +291,22 @@ BEGIN
     DEFPUSHBUTTON   "Cancel", IDCANCEL, 259, 209, 54, 14
 END
 
-IDD_KEYMAP DIALOGEX 0, 0, 380, 240
+IDD_KEYMAP DIALOGEX 0, 0, 380, 268
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Keymap"
 FONT 8, "MS Shell Dlg", 400, 0, 1
 BEGIN
-    CONTROL         "", IDC_KM_LIST, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 7, 7, 300, 194
-    PUSHBUTTON      "&Add...", IDC_KM_ADD, 313, 7, 60, 14
-    PUSHBUTTON      "&Edit...", IDC_KM_EDIT, 313, 25, 60, 14
-    PUSHBUTTON      "&Remove", IDC_KM_REMOVE, 313, 43, 60, 14
-    PUSHBUTTON      "Reset to &Default (PCOMM)", IDC_KM_RESET, 313, 73, 60, 28, BS_MULTILINE
-    PUSHBUTTON      "Use &tn5250 Layout", IDC_KM_TN5250, 313, 105, 60, 28, BS_MULTILINE
-    LTEXT           "", IDC_KM_BASE, 7, 204, 366, 16
-    DEFPUSHBUTTON   "OK", IDOK, 259, 222, 54, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 319, 222, 54, 14
+    LTEXT           "&Layout:", -1, 7, 9, 30, 8
+    COMBOBOX        IDC_KM_LAYOUT, 40, 7, 267, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "", IDC_KM_BASE, 7, 25, 366, 24
+    LTEXT           "Your &changes:", -1, 7, 53, 100, 8
+    CONTROL         "", IDC_KM_LIST, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 7, 64, 300, 176
+    PUSHBUTTON      "&Add...", IDC_KM_ADD, 313, 64, 60, 14
+    PUSHBUTTON      "&Edit...", IDC_KM_EDIT, 313, 82, 60, 14
+    PUSHBUTTON      "&Remove", IDC_KM_REMOVE, 313, 100, 60, 14
+    PUSHBUTTON      "Restore &Defaults", IDC_KM_RESET, 313, 130, 60, 14
+    DEFPUSHBUTTON   "OK", IDOK, 259, 247, 54, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 319, 247, 54, 14
 END
 
 IDD_KEYMAP_ENTRY DIALOGEX 0, 0, 260, 147
@@ -371,18 +386,20 @@ BEGIN
     IDS_TB_RECONNECT     "Reconnect"
     IDS_TB_REBOOT        "Reboot (Power Cycle)"
     IDS_TB_SETUP         "Setup"
-    IDS_NOT_CONNECTED    "not connected"
-    IDS_NO_PROFILE       "no profile"
+    IDS_NOT_CONNECTED    "Not connected"
+    IDS_NO_PROFILE       "No profile"
     IDS_TLS_OFF          "TLS off"
     IDS_ROMS_MISSING     "The ROM images for this terminal are missing or damaged."
     IDS_ASSOC_CONFIRM    "Open .em34xx profile files with this copy of em34xxw when you double-click them?\n\nThis writes file-type entries for your user account only (HKEY_CURRENT_USER\\Software\\Classes)."
     IDS_ASSOC_DONE       ".em34xx files now open with em34xxw."
-    IDS_SAVE_CHANGES     "Save the changes to the profile \"%s\"?"
-    IDS_DELETE_CONFIRM   "Delete the profile \"%s\"?"
+    IDS_SAVE_CHANGES     "Save the changes to the profile ""%s""?"
+    IDS_DELETE_CONFIRM   "Delete the profile ""%s""?"
     IDS_FILTER_ROMS      "ROM images (*.bin;*.rom)|*.bin;*.rom|All files (*.*)|*.*|"
     IDS_FILE_TYPE_NAME   "em34xx connection profile"
     IDS_ROMS_NONE        "No ROM images found. Import them to continue."
     IDS_MODEL_RESET_CONFIRM "Change the terminal type to IBM %s? The terminal restarts and reconnects."
+    IDS_MOUSE_PLUG_CONFIRM  "Plug a mouse into the terminal? The terminal restarts and reconnects."
+    IDS_MOUSE_UNPLUG_CONFIRM "Unplug the terminal's mouse? The terminal restarts and reconnects."
 END
 
 // --- Version ------------------------------------------------------------------

@@ -40,7 +40,9 @@ public:
     PrinterClient& operator=(const PrinterClient&) = delete;
 
     void set_tls_trust_handler(telnet::TlsTrustHandler fn) { conn_.set_tls_trust_handler(std::move(fn)); }
-    bool start(std::string& error) { return conn_.start(error); }
+    // False, with the reason, when the configuration or the environment it
+    // would send is invalid, or the connection cannot start.
+    bool start(std::string& error);
     void stop() { conn_.stop(); }
     // Ready once the host's startup response says the session started.
     ConnState state() const { return conn_.state(); }

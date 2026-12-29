@@ -65,6 +65,8 @@ struct TestDisplay : DisplaySessionPort {
     uint64_t screen_generation() const override { return generation; }
     void screen_snapshot(ScreenState& out) const override { out = screen; }
     bool take_alarm() override { const bool a = alarm; alarm = false; return a; }
+    std::vector<PointerAction> pointer;
+    void pointer_action(const PointerAction& a) override { pointer.push_back(a); }
     void operator_action(const OperatorAction& a) override {
         actions.push_back(a);
         if (echo && a.kind == OperatorAction::Kind::Character) {
@@ -554,6 +556,117 @@ TEST_CASE("keystroke round trip") {
     CHECK(b.host->station(0)->counters().keys == 5);
 }
 
+TEST_CASE("pointing device: a 3486/3487 with a mouse reports button events with their position") {
+    Bench b({display_at(0)});
+    FakeStationOptions o;
+    o.is_348x = true;
+    o.pointer = true;
+    FakeStation f(0, o);
+    TestDisplay d;
+    b.plug(f);
+    b.host->station(0)->attach_display(&d);
+    REQUIRE(b.run_until([&] { return d.ready_count == 1; }));
+    CHECK(d.id.is_348x());
+    CHECK(d.id.has_pointer());
+    CHECK(f.pointer_reporting());
+    CHECK((f.wcd_byte2() & 0xC0) == 0xC0);
+    CHECK(f.exception() == 0);
+
+    // Press and release queued back to back, then a double click with the
+    // right button's press in the same record, Shift held.
+    f.pointer_event(1, 0, 0, 6 * 80 + 20);
+    f.pointer_event(2, 0, 0, 6 * 80 + 20);
+    REQUIRE(b.run_until([&] { return d.pointer.size() == 2; }));
+    CHECK(d.pointer[0].button == PointerAction::Button::Left);
+    CHECK(d.pointer[0].kind == PointerAction::Kind::Press);
+    CHECK(d.pointer[0].row == 6);
+    CHECK(d.pointer[0].col == 20);
+    CHECK_FALSE(d.pointer[0].shift);
+    CHECK(d.pointer[1].kind == PointerAction::Kind::Release);
+    f.press(0x12);   // shift make
+    b.run_for(100 * kMs);
+    f.pointer_event(3, 1, 0, 23 * 80 + 79);
+    REQUIRE(b.run_until([&] { return d.pointer.size() == 4; }));
+    CHECK(d.pointer[2].button == PointerAction::Button::Left);
+    CHECK(d.pointer[2].kind == PointerAction::Kind::DoubleClick);
+    CHECK(d.pointer[2].shift);
+    CHECK(d.pointer[2].row == 23);
+    CHECK(d.pointer[2].col == 79);
+    CHECK(d.pointer[3].button == PointerAction::Button::Right);
+    CHECK(d.pointer[3].kind == PointerAction::Kind::Press);
+    CHECK(f.pointer_events_dropped() == 0);
+    CHECK(f.exception() == 0);
+
+    // The screen still paints, and keys still arrive, with reporting on.
+    d.put(2, 3, "AB");
+    f.press(0x1B);
+    REQUIRE(b.run_until([&] { return screen_matches(f, d.screen) && d.actions.size() == 1; }));
+    CHECK(b.host->station(0)->counters().pointer_events == 4);
+
+    // A power cycle: reporting is off in the terminal and switched on again.
+    f.power_on();
+    REQUIRE(b.run_until([&] { return d.ready_count == 2; }));
+    CHECK(f.pointer_reporting());
+}
+
+TEST_CASE("pointing device: a button event read in the middle of a repaint leaves the screen whole") {
+    Bench b({display_at(0)});
+    FakeStationOptions o;
+    o.is_348x = true;
+    o.pointer = true;
+    FakeStation f(0, o);
+    TestDisplay d;
+    b.plug(f);
+    b.host->station(0)->attach_display(&d);
+    REQUIRE(b.run_until([&] { return d.ready_count == 1; }));
+    for (unsigned r = 0; r < 20; ++r) d.put(r, 2 + r, "A LINE OF MENU TEXT THAT FILLS THE SCREEN");
+    REQUIRE(b.run_until([&] { return screen_matches(f, d.screen); }));
+    REQUIRE(b.run_until([&] { return b.host->station(0)->mirror().matches(d.screen); }));
+
+    // A mostly empty panel replaces it, and at every step of that repaint
+    // a button event arrives.
+    for (unsigned at = 1; at < 12; ++at) {
+        CAPTURE(at);
+        d.resize(24, 80);
+        d.put(0, 20 + at, "CONFIRM");
+        d.put(2, 1, "PRESS ENTER TO CONFIRM YOUR CHOICE");
+        d.put(22, 1, "F12=CANCEL");
+        const uint64_t steps = b.host->station(0)->counters().steps;
+        const size_t seen = d.pointer.size();
+        b.run_until([&] { return b.host->station(0)->counters().steps >= steps + at; });
+        f.pointer_event(2, 0, 0, 7 * 80 + 21);
+        REQUIRE(b.run_until([&] { return b.host->station(0)->mirror().matches(d.screen); }));
+        b.run_for(50 * kMs);
+        CHECK(screen_matches(f, d.screen));
+        CHECK(f.exception() == 0);
+        CHECK(d.pointer.size() <= seen + 1);
+        for (unsigned r = 0; r < 20; ++r) d.put(r, 2 + r, "A LINE OF MENU TEXT THAT FILLS THE SCREEN");
+        REQUIRE(b.run_until([&] { return b.host->station(0)->mirror().matches(d.screen); }));
+        b.run_for(50 * kMs);
+        CHECK(screen_matches(f, d.screen));
+    }
+}
+
+TEST_CASE("pointing device: none attached, or not a 3486/3487: nothing is enabled") {
+    for (int kind = 0; kind < 2; ++kind) {
+        Bench b({display_at(0)});
+        FakeStationOptions o;
+        o.is_348x = kind == 0;   // a 348x without a mouse, then a 3477
+        FakeStation f(0, o);
+        TestDisplay d;
+        b.plug(f);
+        b.host->station(0)->attach_display(&d);
+        REQUIRE(b.run_until([&] { return d.ready_count == 1; }));
+        CHECK(d.id.is_348x() == (kind == 0));
+        CHECK_FALSE(d.id.has_pointer());
+        CHECK_FALSE(f.pointer_reporting());
+        CHECK((f.wcd_byte2() & 0xC0) == 0);
+        CHECK(f.exception() == 0);
+        d.put(2, 3, "AB");
+        REQUIRE(b.run_until([&] { return screen_matches(f, d.screen); }));
+    }
+}
+
 TEST_CASE("keystroke round trip with a 122-key typewriter keyboard") {
     Bench b({display_at(0)});
     FakeStationOptions opt;
@@ -881,6 +994,11 @@ struct FakeEngine : tn5250::DisplaySession {
         return tn5250::KeyResult::Accepted;
     }
     tn5250::KeyResult key_function(tn5250::Key k) override { keys.push_back(k); return tn5250::KeyResult::Accepted; }
+    std::vector<tn5250::PointerEvent> pointer;
+    tn5250::KeyResult pointer_event(const tn5250::PointerEvent& ev) override {
+        pointer.push_back(ev);
+        return tn5250::KeyResult::Accepted;
+    }
     tn5250::KeyResult key_aid(tn5250::Aid a) override { aids.push_back(a); return tn5250::KeyResult::Accepted; }
     void set_record_sink(RecordSink) override {}
 };
@@ -934,6 +1052,31 @@ TEST_CASE("tn5250 session adapter: the clicker follows the engine and Hex reache
     adapter.operator_action(a);
     REQUIRE(e.keys.size() == 1);
     CHECK(e.keys[0] == tn5250::Key::Hex);
+}
+
+TEST_CASE("tn5250 session adapter passes button events to the session") {
+    Bench b({display_at(0)});
+    FakeStationOptions o;
+    o.is_348x = true;
+    o.pointer = true;
+    FakeStation f(0, o);
+    FakeEngine e;
+    Tn5250DisplayAdapter adapter(e);
+    b.plug(f);
+    b.host->station(0)->attach_display(&adapter);
+    REQUIRE(b.run_until([&] { return adapter.device_ready(); }));
+    f.pointer_event(0, 1, 0, 21 * 80 + 4);
+    f.pointer_event(0, 0, 3, 5);
+    REQUIRE(b.run_until([&] { return e.pointer.size() == 2; }));
+    CHECK(e.pointer[0].button == tn5250::PointerButton::Right);
+    CHECK(e.pointer[0].action == tn5250::PointerAction::Press);
+    CHECK(e.pointer[0].row == 21);
+    CHECK(e.pointer[0].col == 4);
+    CHECK_FALSE(e.pointer[0].shift);
+    CHECK(e.pointer[1].button == tn5250::PointerButton::Middle);
+    CHECK(e.pointer[1].action == tn5250::PointerAction::DoubleClick);
+    CHECK(e.pointer[1].row == 0);
+    CHECK(e.pointer[1].col == 5);
 }
 
 TEST_CASE("local controller: on line with a local screen, typed characters echo") {

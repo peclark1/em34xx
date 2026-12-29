@@ -47,13 +47,26 @@ application icon (16 to 64 px its own drawings, 96 to 512 px whole-number
 enlargements, so no size is smoothed), the toolbar and status glyphs at 16,
 24, 32 and 48 px, and the document icon.
 
+Each glyph but the session orbs also has a dark drawing,
+`glyphs/<name>-dark-<n>.png`: its neutral colours (outline, paper, grey
+fill) turned over in lightness, so the outlines are light; green, red, amber
+and blue stay. `glyph()` (`qt_util.cpp`) draws the dark one while the
+application palette's window colour is dark, choosing at each paint, so a
+desktop switched between light and dark while em34xx runs is followed; the
+status bar's glyphs are pixmaps, drawn again on the window's palette change.
+The orbs are lamps, one drawing on either background. em34xxw uses the same
+dark drawings in Windows' dark app mode (docs/frontend-win32.md, "Dark
+mode"); em34xx.app's are SF Symbols and system colours, which follow the
+appearance themselves.
+
 ## Start-up
 
 As em34xxw's ("Start-up" in [frontend-win32.md](frontend-win32.md)):
 
-1. The command line: `em34xx-qt [PROFILE.em34xx]`, plus `--help` and
-   `--version` (the emulator's own options are not taken: they belong to
-   the developer build, `em34xx`). Anything else is an error, exit code 2.
+1. The command line: `em34xx-qt [PROFILE.em34xx]`, plus `--help`,
+   `--version`; the
+   emulator's other options are not taken: they belong to the developer
+   build, `em34xx`. Anything else is an error, exit code 2.
    Qt gets the program name only: its own options (`-platform`, `-style`)
    are set through the environment (`QT_QPA_PLATFORM`, `QT_STYLE_OVERRIDE`).
 2. **The display.** Without a usable platform plugin (a display that
@@ -169,7 +182,9 @@ terminal types in em34xxw's order, 3270 before 5250 and monochrome before
 colour within each, each naming its protocol, "IBM 3483-V (3270,
 colour)"; a model without its ROM images is grey and says so; one tab per
 session of the selected terminal over one set of fields, and the tabs
-follow the terminal type), TLS Settings (Fetch on a
+follow the terminal type; **Protocol** above the tabs, as
+em34xxw's, docs/frontend-win32.md "The profile editor"), with the session's own TLS
+Settings and Printer Settings buttons under its fields, TLS Settings (Fetch on a
 worker thread; the dialog may close first), Printer Settings (the selected
 session's paper and fonts, docs/output-tray.md "Fonts"), the name prompt, Untrusted
 Certificate (Stop is the default), Certificate Not Valid (Cancel is the
@@ -189,6 +204,10 @@ message says the connection was refused; read, not run: no test waits the
 ten minutes). em34xxw's queue has the same
 structure and still records such a late Trust Permanently in the profile
 (read, not run).
+
+Protocol above the session tabs was validated by hand by the maintainer on
+WSLg (2026-12-28). The TLS Settings and Printer Settings buttons moved onto
+the session tab after that; the GUI test covers them, not yet a hand check.
 
 **File association**: Settings > "Open .em34xx files with em34xx-qt..."
 asks first, then writes, for the user only, the file type
@@ -231,9 +250,23 @@ menu command runs. Forced releases do not invoke tap actions such as Enter
 or Reset.
 
 **Edit > Copy (Ctrl+Shift+C), Paste (Ctrl+Shift+V), Select All (Ctrl+Shift+A)**
-and Copy Screen provide native terminal clipboard operations.
+and Copy Screen provide native terminal clipboard operations. Copy Screen
+as Image (also in the screen's context menu) puts the picture as drawn on the
+clipboard: the status row and cursor included, at the window's size, with the
+CRT rendering if it is on and without the selection's highlight.
 See [keyboard.md](keyboard.md#clipboard-paste) for the supported text,
 pacing and limitations.
+
+## Sound
+
+The terminal's alarm and clicker play on the default audio output
+(PulseAudio or ALSA), as the terminal's piezo (sound.md); the front end
+has no sound code of its own. Settings > "Enable sound" turns it off and
+on at once (`[sound] enabled` in `settings.toml`, `--no-sound`
+to the Application at start). Validated by hand by the maintainer on
+WSLg ("RDP Sink", a 3477 on line to an IBM i): the alarm, the clicker and
+Setup's volumes sound as on em34xxw, and the Settings check box works.
+With no audio server the terminal is silent and says so in the log.
 
 ## Ending
 
@@ -274,7 +307,8 @@ screenshot of each screen.
 | Scenario | What |
 | --- | --- |
 | `first-start` | no ROM images: the ROM dialog before any window says one model's images are needed; closed, the error box, exit code 1 |
-| `profiles` | Connect to Profile at start; New (name prompt, editor), Copy, Delete (asked); Connect (title, status bar, POST); Connection Settings marks the profile modified, Save clears it; Settings, Keymap and Key Mapping (Ctrl+F5 captured from a synthetic key event with its XKB keycode), About and its notices, ROM Images; the file association (desktop entry and file type written); Zoom; Disconnect turns the button into Reconnect; Exit writes the profile, NVRAM, keymap and window placement |
+| `profiles` | Connect to Profile at start; New (name prompt, editor), Copy, Delete (asked); Connect (title, status bar; the Save and lock glyphs light, dark under a dark palette, light again; POST); Connection Settings marks the profile modified, Save clears it; Settings, Keymap and Key Mapping (Ctrl+F5 captured from a synthetic key event with its XKB keycode), About and its notices, ROM Images; the file association (desktop entry and file type written); Zoom; Disconnect turns the button into Reconnect; Exit writes the profile, NVRAM, keymap and window placement |
+| `keymap` | the keymap editor's Layout choice: an unchanged PCOMM copy saved in full by an earlier version opens as IBM Personal Communications with no changes, and Cancel leaves the file; a copy with a rule edited, one removed and one added opens as PCOMM with those three changes; choosing Unicomp keeps them, and OK writes `base = "unicomp"` and three rules; reopened as saved, Restore Defaults (asked) leaves PCOMM with no changes, written on OK |
 | `foreign` | a profile from outside the profiles folder: the question names the host and "TLS, certificate NOT VERIFIED", No is the default and leaves the terminal idle |
 | `trust` | two local `openssl s_server`s: a self-signed certificate brings Untrusted Certificate (the orb orange meanwhile), Trust Permanently pins it in the saved profile; an expired one brings Certificate Not Valid with Connect Anyway disabled, and Cancel holds the session (no second prompt). Skipped without the `openssl` command |
 | `placement` | a saved window exactly as wide as the screen's available area is restored at its size, at the screen's edge (an inverted `std::clamp` range aborted every start under `_GLIBCXX_ASSERTIONS`) |
@@ -289,6 +323,10 @@ Facts and their standing:
 - observed (2026-11-28, same system): all seven pass, `tn3270` among
   them, and its screenshots were looked at (the host's screen on the 3483,
   the editor with one session tab).
+- observed (2026-12-18, Fedora 45, Qt 6.12.1, `offscreen` platform): the
+  `keymap` scenario passes and its screenshots were looked at (the edited
+  old copy as PCOMM with three changes, the same changes under Unicomp,
+  the Restore Defaults question, PCOMM with no changes).
 - observed (2026-11-26, same system): with `QT_QPA_PLATFORM=bogus`, with
   `xcb` and `DISPLAY=:97`, with `wayland` and no socket, and with no display
   variables and an empty `XDG_RUNTIME_DIR`, the program writes Qt's reason
@@ -315,14 +353,64 @@ Facts and their standing:
   Whether Qt can ask a Wayland compositor to give them up has not been
   established.
 
+## Mouse (experimental)
+
+A connection profile can plug a PS/2 mouse into a 3486/3487's
+pointing-device port: Connection Settings, "Enable mouse support"
+(`pointing_device = "mouse"` in the profile; docs/bringup-3486.md).
+Only a terminal type that has the port offers it. Plugging the mouse in or
+out restarts the terminal, as another terminal type does (Connection
+Settings asks first), and its sessions reconnect. A profile that names a
+mouse for a model without the port is refused (`Profile::validate`).
+
+Without the mouse, the host's mouse selects text and the right button opens
+the Copy and Paste menu. With it, the buttons are the
+terminal's: Shift+drag selects text and Shift+right click opens the menu
+(the 5494's own shifted button events, copy and paste, are not
+implemented). The screen forwards the host's mouse to
+the terminal's. While the host's pointer is over the picture (the
+raster, not the tube's border or the black around it) the terminal's
+pointer follows it to the cell underneath (`PointerSink::pointer_at`; the
+emulated mouse still sends only relative movement, worked out from where
+the terminal's pointer is). When the host's pointer leaves the picture
+(onto the border, or out of the window) the terminal's is parked in the
+bottom right cell of the main window, and comes straight back from there:
+the firmware always draws it, so it cannot be hidden. The mapping goes
+through the letterboxing, the device pixel ratio and the tube's border, so
+it is meant to hold at any window size, zoom and scale factor. The left,
+right and middle buttons are passed on; a press
+outside the picture is not, a release always is. A double click is passed
+on as two presses: the terminal times its own double click. The host's
+pointer is neither hidden nor confined.
+
+Not yet tried: touch screens and tablets (Qt turns a touch into mouse
+events, so they should take the same path), HiDPI scale factors other
+than 1.
+
 ## Known gaps
 
-As em34xxw's: no sound (the alarm is silent), no printer sessions, one
-global keymap. The colour 3486/3487's monitor alignment is marked done by
-the model (docs/bringup-3486.md).
+As em34xxw's: no printer sessions, one global keymap. The colour
+3486/3487's monitor alignment is marked done by the model
+(docs/bringup-3486.md).
 
-### Experimental QCMD command queue
+## Experimental QCMD command queue
 
-Copy one CL command per line, enter QCMD partial display with detailed messages and history at Bottom, then select **Terminal > Run Commands from Clipboard...** (Ctrl+Shift+R, also in the screen context menu). Review the read-only clipboard snapshot and explicitly confirm Run. Normal Paste (Ctrl+Shift+V) never runs commands. No dock or separate command editor is required.
+The queue supports a single TN5250 display running English 24x80 OS/400
+V2R3 QCMD. Copy one CL command per line (up to 73 characters each).
+Enter QCMD partial display with detailed messages, history at Bottom and
+a blank command field. Select **Terminal > Run Commands from Clipboard…**
+(Ctrl+Shift+R, also in the screen context menu), review the read-only
+clipboard snapshot and confirm Run. Normal Paste (Ctrl+Shift+V) only types
+or navigates.
 
-The existing status bar shows queue progress and Cancel, with Resume available only at a validated return to the original empty QCMD field. Non-modal pause notifications identify the current command and visible messages when unambiguous. Dismiss the notice and interact with the terminal; resume always advances, never repeats. A completion or stopped summary remains briefly in the status bar. Manual key input or loss of window activation stops a dispatching queue; a paused queue survives these incidental events. Explicit cancellation and session replacement/reset still stop the queue. No command lists or result logs are persisted by this feature. Initial support is Qt and English 24x80 V2R3 QCMD, with 73-character commands and conservative result classification.
+The status bar shows queue progress and offers Cancel. The queue pauses
+for errors, ambiguous results and operator interaction. Return to the
+original empty QCMD field to enable Resume, which advances to the next
+command. A pause notice shows visible messages when they can be matched
+to the current command. Manual input or window deactivation stops active
+dispatch. A paused queue remains available for manual recovery. Session
+replacement or reset stops the queue. An already submitted command
+continues on the host.
+
+See [QCMD development and validation notes](qcmd-command-queue-plan.md)
+for the observed screen layout and history rules.

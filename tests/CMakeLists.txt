@@ -21,9 +21,11 @@ add_executable(em34xx_unit_tests
   test_twinax_engine.cpp
   test_wsc.cpp
   test_session_cycle.cpp
+  test_sound.cpp
   fake_station.cpp
 )
-target_link_libraries(em34xx_unit_tests PRIVATE em34xx_machines em34xx_host em34xx_warnings doctest::doctest)
+target_link_libraries(em34xx_unit_tests PRIVATE em34xx_machines em34xx_host em34xx_sound em34xx_warnings
+  doctest::doctest)
 target_compile_definitions(em34xx_unit_tests PRIVATE EM34XX_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_test(NAME unit COMMAND em34xx_unit_tests)
 
@@ -36,6 +38,7 @@ add_executable(em34xx_app_tests
   test_burn_in.cpp
   test_display.cpp
   test_connect.cpp
+  test_attachments.cpp
   test_cut_controller.cpp
   test_probe.cpp
   test_gdb_stub.cpp
@@ -145,6 +148,7 @@ add_executable(em34xx_tn5250_tests
   test_tn5250_fr15.cpp
   test_tn5250_fr13.cpp
   test_tn5250_fr16.cpp
+  test_tn5250_pointer.cpp
   test_tn5250_tls.cpp
   test_bridge.cpp
   fake_station.cpp
@@ -195,9 +199,18 @@ if(EM34XX_HAVE_QT)
   add_executable(em34xx_qt_gui_test qt_gui_test.cpp)
   target_link_libraries(em34xx_qt_gui_test PRIVATE em34xx_frontend_qt Qt6::Widgets em34xx_warnings)
   if(EXISTS "${PROJECT_SOURCE_DIR}/roms/95f4171.bin" AND EXISTS "${PROJECT_SOURCE_DIR}/roms/95f4172.bin")
-    foreach(_scenario IN ITEMS first-start profiles foreign trust placement burn-in tn3270 output-tray qcmd-clipboard)
+    foreach(_scenario IN ITEMS first-start profiles keymap foreign trust placement burn-in tn3270 output-tray qcmd-clipboard)
       add_test(NAME qt_gui_${_scenario} COMMAND em34xx_qt_gui_test ${_scenario} "${PROJECT_SOURCE_DIR}/roms")
       set_tests_properties(qt_gui_${_scenario} PROPERTIES LABELS "rom;qt" TIMEOUT 120 SKIP_RETURN_CODE 77)
     endforeach()
+    # The glyph steps again with every screen at twice the pixels.
+    add_test(NAME qt_gui_profiles_2x COMMAND em34xx_qt_gui_test profiles "${PROJECT_SOURCE_DIR}/roms")
+    set_tests_properties(qt_gui_profiles_2x PROPERTIES LABELS "rom;qt" TIMEOUT 120 SKIP_RETURN_CODE 77
+                         ENVIRONMENT "QT_SCALE_FACTOR=2")
   endif()
 endif()
+
+# No test opens the host's audio output: a terminal that boots would sound
+# its POST alarm through the speakers (docs/sound.md).
+get_property(_em34xx_tests DIRECTORY PROPERTY TESTS)
+set_property(TEST ${_em34xx_tests} APPEND PROPERTY ENVIRONMENT "EM34XX_AUDIO=none")

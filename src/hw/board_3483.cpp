@@ -624,7 +624,7 @@ void Board3483::Display::draw(Framebuffer& fb) {
 Board3483::System::System(Board3483& board) : Device("system-3483"), board_(board) { board_.system_ = this; }
 
 void Board3483::System::reset() {
-    if (audio_ && (regs_[0x02 >> 1] & 0x0080)) audio_->tone(false, 0.0);
+    if (audio_ && (regs_[0x02 >> 1] & 0x0080)) audio_->tone(false, 0);
     regs_.fill(0);
     channels_ = {};
     tx_left_ = rx_left_ = hold_left_ = 0;
@@ -754,17 +754,16 @@ uint16_t Board3483::System::read_word(unsigned off) const {
 // cleared with bits 6-0 = setup byte 3C8 (the clicker volume, item 29h);
 // POST's beeps (C000:83CD) set bit 7 with a pattern byte; reset writes
 // 809B and the end of the early RAM and ROM checks 8000, so the alarm
-// sounds until they pass]. Bits 6-0 as volume is a hypothesis (the pitch
-// is not set anywhere: the sink's default); bit 15 is always set after the
-// checks (hypothesis: speaker enable).
+// sounds until they pass]. Bits 6-0 as volume is a hypothesis; bit 15 is
+// always set after the checks (hypothesis: speaker enable).
 void Board3483::System::alarm_write(uint16_t value, uint16_t old) {
     if ((value ^ old) & 0x0080) {
         LOG_DEBUG("sound", "alarm %s (level %02X)", (value & 0x80) ? "on" : "off", value & 0x7F);
-        if (audio_) audio_->tone((value & 0x0080) != 0, 0.0);
+        if (audio_) audio_->tone((value & 0x0080) != 0, value & 0x7Fu);
     }
     if ((value & ~old) & 0x0400) {
         LOG_TRACE("sound", "click (level %02X)", value & 0x7F);
-        if (audio_) audio_->click();
+        if (audio_) audio_->click(value & 0x7Fu);
     }
 }
 

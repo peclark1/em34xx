@@ -13,6 +13,9 @@ em34xx.desktop names the installed ones.
 
 Also writes em34xxw's toolbar and status bar glyphs, one PNG per glyph and
 size, into src/frontend/qt/res/glyphs/<name>-<n>.png (16, 24, 32 and 48 px),
+and beside each but the orbs its dark-theme drawing, <name>-dark-<n>.png
+(gen_win32_assets.for_dark: light outlines; em34xx-qt picks one by the
+palette, qt_util.cpp glyph()),
 and the profile document icon into hicolor/<n>x<n>/mimetypes/
 application-x-em34xx-profile.png (16, 32, 48 and 256 px).
 Run from the repository root: python3 tools/gen_linux_assets.py
@@ -54,6 +57,10 @@ def main():
     for name, glyph in glyphs():
         for n in GLYPH_SIZES:
             m.write_png(os.path.join(GLYPHS, "%s-%d.png" % (name, n)), rgba_rows(w.render(glyph, n)))
+            # The orbs are lamps, coloured on any background: one drawing.
+            if not name.startswith("orb-"):
+                m.write_png(os.path.join(GLYPHS, "%s-dark-%d.png" % (name, n)),
+                            rgba_rows(w.render(w.for_dark(glyph), n)))
     for n in DOCUMENT_SIZES:
         folder = os.path.join(OUT, "%dx%d" % (n, n), "mimetypes")
         os.makedirs(folder, exist_ok=True)

@@ -6,6 +6,9 @@
 #include "machine/model_info.hpp"
 #include <doctest/doctest.h>
 
+#include <filesystem>
+#include <fstream>
+
 using namespace em34xx;
 
 TEST_CASE("display subtype names and shorthands") {
@@ -58,6 +61,23 @@ TEST_CASE("display and keyboard options from the command line") {
     REQUIRE(parse_command_line(5, const_cast<char**>(argv3), c3, err));
     CHECK(c3.model == "3487-HG");
     CHECK(c3.terminal.phosphor == "paperwhite");
+    CHECK(c3.sound);
+
+    // The sound: on unless --no-sound; [sound] enabled in a configuration file.
+    AppConfig c4;
+    const char* argv4[] = {"em34xx", "--no-sound"};
+    REQUIRE(parse_command_line(2, const_cast<char**>(argv4), c4, err));
+    CHECK_FALSE(c4.sound);
+    CHECK(config_to_toml(c4).find("enabled = false") != std::string::npos);
+    const auto path = std::filesystem::temp_directory_path() / "em34xx_test_sound.toml";
+    {
+        std::ofstream f(path);
+        f << "[sound]\nenabled = false\n";
+    }
+    AppConfig c5;
+    REQUIRE(load_config_file(path.string(), c5, err));
+    CHECK_FALSE(c5.sound);
+    std::filesystem::remove(path);
 }
 
 TEST_CASE("keyboard ID resolution") {

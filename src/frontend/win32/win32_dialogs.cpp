@@ -279,6 +279,7 @@ INT_PTR CALLBACK settings_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         }
         for (const char* label : {"Off", "Slow", "Fast", "Hyper"}) combo_add(dlg, IDC_SET_BURN, label);
         combo_set_sel(dlg, IDC_SET_BURN, int(d->s.burn_in));
+        CheckDlgButton(dlg, IDC_SET_SOUND, d->s.sound ? BST_CHECKED : BST_UNCHECKED);
         set_text(dlg, IDC_SET_FOLDER, "User folder: " + d->dirs->root());
         return TRUE;
     }
@@ -311,6 +312,7 @@ INT_PTR CALLBACK settings_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             if (tv >= 0 && tv < 5) d->s.tls_min_version = kTlsVersions[tv];
             const int burn = combo_sel(dlg, IDC_SET_BURN);
             if (burn >= 0 && burn <= int(BurnSpeed::Hyper)) d->s.burn_in = BurnSpeed(burn);
+            d->s.sound = IsDlgButtonChecked(dlg, IDC_SET_SOUND) == BST_CHECKED;
             EndDialog(dlg, IDOK);
             return TRUE;
         }
@@ -404,18 +406,11 @@ struct FetchJob {
 };
 
 struct TlsDlg {
-    Profile p;
+    ProfileSession p;
+    std::string title;
     const AppSettings* s;
     std::shared_ptr<FetchJob> job;
 };
-
-// The session whose certificate Fetch reads: the first that uses TLS
-// (session 1 when none does yet).
-size_t tls_fetch_session(const Profile& p) {
-    for (size_t i = 0; i < p.sessions.size(); ++i)
-        if (p.sessions[i].used() && p.sessions[i].tls) return i;
-    return 0;
-}
 
 void tls_enable(HWND dlg) {
     const bool hash = IsDlgButtonChecked(dlg, IDC_TLS_HASH) == BST_CHECKED;
@@ -426,17 +421,16 @@ INT_PTR CALLBACK tls_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_INITDIALOG: {
         TlsDlg* d = init_dialog_data<TlsDlg>(dlg, lp);
+        SetWindowTextW(dlg, widen(d->title).c_str());
         const int radio = d->p.tls_mode == ProfileTlsMode::System      ? IDC_TLS_SYSTEM
                           : d->p.tls_mode == ProfileTlsMode::AcceptAll ? IDC_TLS_ANY
                                                                        : IDC_TLS_HASH;
         CheckRadioButton(dlg, IDC_TLS_SYSTEM, IDC_TLS_HASH, radio);
-        set_text(dlg, IDC_TLS_HASH_EDIT, d->p.tls_cert_sha256);
-        const size_t fs = tls_fetch_session(d->p);
-        const ProfileSession& src = d->p.sessions[fs];
+        set_text(dlg, IDC_TLS_HASH_EDIT, d->p.cert_sha256);
         set_text(dlg, IDC_TLS_FETCH_HOST,
-                 src.used() ? format("from %s:%u (session %zu)", src.host.c_str(), src.port, fs + 1)
-                            : std::string("enter the session 1 host first"));
-        EnableWindow(GetDlgItem(dlg, IDC_TLS_FETCH), src.used());
+                 d->p.used() ? format("from %s:%u", d->p.host.c_str(), d->p.port)
+                             : std::string("enter the host first"));
+        EnableWindow(GetDlgItem(dlg, IDC_TLS_FETCH), d->p.used());
         combo_add(dlg, IDC_TLS_MINVER, "Default (" + tls_version_label(d->s->tls_min_version) + ")");
         combo_set_sel(dlg, IDC_TLS_MINVER, 0);
         for (size_t i = 0; i < 5; ++i) {
@@ -493,9 +487,8 @@ INT_PTR CALLBACK tls_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             job->target = dlg;
             d->job = job;
             TelnetConfig cfg;
-            const ProfileSession& src = d->p.sessions[tls_fetch_session(d->p)];
-            cfg.host = src.host;
-            cfg.port = src.port;
+            cfg.host = d->p.host;
+            cfg.port = d->p.port;
             cfg.tls = true;
             cfg.tls_min_version = d->s->tls_min_version;
             const int mv = combo_sel(dlg, IDC_TLS_MINVER);
@@ -515,15 +508,15 @@ INT_PTR CALLBACK tls_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         case IDOK: {
-            Profile p = d->p;
+            ProfileSession p = d->p;
             p.tls_mode = IsDlgButtonChecked(dlg, IDC_TLS_ANY) == BST_CHECKED    ? ProfileTlsMode::AcceptAll
                          : IsDlgButtonChecked(dlg, IDC_TLS_HASH) == BST_CHECKED ? ProfileTlsMode::Fingerprint
                                                                                 : ProfileTlsMode::System;
-            p.tls_cert_sha256 = trim(get_text(dlg, IDC_TLS_HASH_EDIT));
+            p.cert_sha256 = trim(get_text(dlg, IDC_TLS_HASH_EDIT));
             Sha256Digest digest;
-            if (!p.tls_cert_sha256.empty() && parse_sha256_fingerprint(p.tls_cert_sha256, digest))
-                p.tls_cert_sha256 = format_sha256_fingerprint(digest);   // canonical form
-            if (p.tls_mode == ProfileTlsMode::Fingerprint && !parse_sha256_fingerprint(p.tls_cert_sha256, digest)) {
+            if (!p.cert_sha256.empty() && parse_sha256_fingerprint(p.cert_sha256, digest))
+                p.cert_sha256 = format_sha256_fingerprint(digest);   // canonical form
+            if (p.tls_mode == ProfileTlsMode::Fingerprint && !parse_sha256_fingerprint(p.cert_sha256, digest)) {
                 error_box(dlg, "Not a SHA-256 fingerprint.");
                 return TRUE;
             }
@@ -552,7 +545,7 @@ namespace {
 
 struct PrinterDlg {
     ProfilePrinter p;
-    size_t session;
+    std::string title;
     bool laserjet;
 };
 
@@ -584,7 +577,7 @@ INT_PTR CALLBACK printer_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_INITDIALOG: {
         PrinterDlg* d = init_dialog_data<PrinterDlg>(dlg, lp);
-        SetWindowTextW(dlg, widen(format("Printer Settings: Session %zu", d->session + 1)).c_str());
+        SetWindowTextW(dlg, widen(d->title).c_str());
         for (PaperStyle st : {PaperStyle::Plain, PaperStyle::GreenBar, PaperStyle::BlueBar})
             combo_add(dlg, IDC_PRN_PAPER, paper_style_label(st));
         PaperStyle chosen = PaperStyle::Plain;
@@ -668,8 +661,8 @@ INT_PTR CALLBACK printer_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
-bool printer_settings_dialog(HWND owner, ProfilePrinter& p, size_t session, bool laserjet) {
-    PrinterDlg d{p, session, laserjet};
+bool printer_settings_dialog(HWND owner, ProfilePrinter& p, const std::string& title, bool laserjet) {
+    PrinterDlg d{p, title, laserjet};
     if (DialogBoxParamW(instance(), MAKEINTRESOURCEW(IDD_PRINTER), owner, guarded_dialog<printer_proc>,
                         reinterpret_cast<LPARAM>(&d)) != IDOK)
         return false;
@@ -677,8 +670,8 @@ bool printer_settings_dialog(HWND owner, ProfilePrinter& p, size_t session, bool
     return true;
 }
 
-bool tls_settings_dialog(HWND owner, Profile& p, const AppSettings& s) {
-    TlsDlg d{p, &s, nullptr};
+bool tls_settings_dialog(HWND owner, ProfileSession& p, const std::string& title, const AppSettings& s) {
+    TlsDlg d{p, title, &s, nullptr};
     if (DialogBoxParamW(instance(), MAKEINTRESOURCEW(IDD_TLS), owner, guarded_dialog<tls_proc>,
                         reinterpret_cast<LPARAM>(&d)) != IDOK)
         return false;
@@ -708,6 +701,7 @@ struct ProfileDlg {
     int model_sel = 0;                     // the selection to fall back to
     size_t session = 0;                    // the session the fields show (its tab)
     HWND page = nullptr;                   // the fields: IDD_PROFILE_SESSION on the tabs
+    std::vector<const Attachment*> kinds;  // the Protocol list, in order
 };
 
 // The terminal type list: every variant of every model that can be
@@ -764,7 +758,9 @@ void profile_draw_model(const ProfileDlg& d, const DRAWITEMSTRUCT& di) {
     const bool selected = (di.itemState & ODS_SELECTED) != 0;
     const bool ready = di.itemID == UINT(-1) || di.itemID >= d.choices.size() || d.choices[di.itemID].ready;
     const bool disabled = (di.itemState & ODS_DISABLED) != 0;
-    FillRect(di.hDC, &di.rcItem, GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+    const bool dark = dialog_is_dark(di.hwndItem);
+    if (dark) fill(di.hDC, di.rcItem, selected ? kDarkHighlight : kDarkField);
+    else FillRect(di.hDC, &di.rcItem, GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW));
     if (di.itemID != UINT(-1)) {
         wchar_t text[128] = L"";
         if (SendMessageW(di.hwndItem, CB_GETLBTEXTLEN, di.itemID, 0) < 127)
@@ -772,7 +768,11 @@ void profile_draw_model(const ProfileDlg& d, const DRAWITEMSTRUCT& di) {
         // Grey for a model that cannot run yet; on the selection bar the
         // highlight colours keep it readable, and its text still says why.
         const int colour = selected ? COLOR_HIGHLIGHTTEXT : (!ready || disabled) ? COLOR_GRAYTEXT : COLOR_WINDOWTEXT;
-        const COLORREF old = SetTextColor(di.hDC, GetSysColor(colour));
+        const COLORREF fore = !dark                    ? GetSysColor(colour)
+                              : selected                 ? kDarkText
+                              : (!ready || disabled)     ? kDarkTextDisabled
+                                                         : kDarkText;
+        const COLORREF old = SetTextColor(di.hDC, fore);
         const int mode = SetBkMode(di.hDC, TRANSPARENT);
         RECT r = di.rcItem;
         r.left += 3;
@@ -781,18 +781,6 @@ void profile_draw_model(const ProfileDlg& d, const DRAWITEMSTRUCT& di) {
         SetTextColor(di.hDC, old);
     }
     if ((di.itemState & ODS_FOCUS) && !(di.itemState & ODS_NOFOCUSRECT)) DrawFocusRect(di.hDC, &di.rcItem);
-}
-
-std::string tls_summary(const Profile& p, const AppSettings& s) {
-    std::string m;
-    switch (p.tls_mode) {
-    case ProfileTlsMode::System: m = "verify normally"; break;
-    case ProfileTlsMode::AcceptAll: m = "accept all certificates (insecure)"; break;
-    case ProfileTlsMode::Fingerprint: m = "accept the certificate " + p.tls_cert_sha256.substr(0, 23) + "..."; break;
-    }
-    TlsVersion v = s.tls_min_version;
-    if (!p.tls_min_version.empty()) parse_tls_version(p.tls_min_version, v);
-    return m + ", minimum " + tls_version_label(v);
 }
 
 bool checked(HWND dlg, int id) { return IsDlgButtonChecked(dlg, id) == BST_CHECKED; }
@@ -808,19 +796,30 @@ INT_PTR CALLBACK profile_page_proc(HWND page, UINT msg, WPARAM wp, LPARAM lp) {
 
 // The session page, with the tab's themed background.
 void profile_make_page(HWND dlg, ProfileDlg& d) {
-    d.page = CreateDialogParamW(instance(), MAKEINTRESOURCEW(IDD_PROFILE_SESSION), dlg, profile_page_proc, 0);
-    if (d.page) EnableThemeDialogTexture(d.page, ETDT_ENABLETAB);
+    d.page = CreateDialogParamW(instance(), MAKEINTRESOURCEW(IDD_PROFILE_SESSION), dlg,
+                                guarded_dialog<profile_page_proc>, 0);
+    if (d.page) EnableThemeDialogTexture(d.page, dialog_is_dark(dlg) ? ETDT_DISABLE : ETDT_ENABLETAB);
 }
 
 // Lay the page on the tab control's display area (below the tab row, which
-// depends on the tabs there are).
+// depends on the tabs there are). A protocol for the whole cable has no
+// tabs: the page then takes their place on the dialog's own background.
 void profile_place_page(HWND dlg, const ProfileDlg& d) {
     if (!d.page) return;
     const HWND tabs = GetDlgItem(dlg, IDC_PE_SESSIONS);
     RECT r;
     GetWindowRect(tabs, &r);
     MapWindowPoints(nullptr, dlg, reinterpret_cast<POINT*>(&r), 2);
-    TabCtrl_AdjustRect(tabs, FALSE, &r);
+    const bool cable = d.p.whole_cable();
+    if (cable) {
+        RECT indent{4, 0, 0, 0};
+        MapDialogRect(dlg, &indent);
+        r.left += indent.left;
+    } else {
+        TabCtrl_AdjustRect(tabs, FALSE, &r);
+    }
+    ShowWindow(tabs, cable ? SW_HIDE : SW_SHOW);
+    EnableThemeDialogTexture(d.page, cable || dialog_is_dark(dlg) ? ETDT_DISABLE : ETDT_ENABLETAB);
     // Directly above the tabs in Z order: under them, Windows paints the
     // tab control over the page's labels and check box (observed on
     // Windows 11; Wine draws it either way). The page is then just before
@@ -828,31 +827,74 @@ void profile_place_page(HWND dlg, const ProfileDlg& d) {
     const HWND above = GetWindow(tabs, GW_HWNDPREV);
     SetWindowPos(d.page, above ? above : HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
                  SWP_SHOWWINDOW);
+    RedrawWindow(d.page, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
-// Show session d.session in the fields.
+// The kinds the terminal's line has into the Protocol list.
+void profile_fill_protocols(HWND dlg, ProfileDlg& d) {
+    d.p.fit_attachment();
+    d.kinds = profile_attachments(d.p.line());
+    SendDlgItemMessageW(dlg, IDC_PE_PROTOCOL, CB_RESETCONTENT, 0, 0);
+    for (size_t k = 0; k < d.kinds.size(); ++k) {
+        combo_add(dlg, IDC_PE_PROTOCOL, d.kinds[k]->label);
+        if (d.kinds[k] == d.p.attachment()) combo_set_sel(dlg, IDC_PE_PROTOCOL, int(k));
+    }
+}
+
+// The page's buttons for the session shown: TLS Settings while Use TLS is
+// ticked, Printer Settings for a session that can be the printer (twinax units).
+void profile_enable_settings(const ProfileDlg& d) {
+    EnableWindow(GetDlgItem(d.page, IDC_PE_TLS_SETTINGS), checked(d.page, IDC_PE_TLS1));
+    EnableWindow(GetDlgItem(d.page, IDC_PE_PRINTER_SETTINGS), d.p.can_print(d.session));
+}
+
+// Show session d.session in the fields: the ones the protocol uses.
 void profile_show_session(HWND, const ProfileDlg& d) {
     const HWND dlg = d.page;
     const ProfileSession& ps = d.p.session(d.session);
+    const Attachment* kind = d.p.attachment();
     set_text(dlg, IDC_PE_HOST1, ps.host);
-    set_text(dlg, IDC_PE_PORT1, ps.used() || d.session == 0 ? std::to_string(ps.port) : std::string());
+    set_text(dlg, IDC_PE_PORT1, ps.used() || (d.session == 0 && ps.port) ? std::to_string(ps.port) : std::string());
     set_text(dlg, IDC_PE_DEV1, ps.device_name);
     CheckDlgButton(dlg, IDC_PE_TLS1, ps.tls ? BST_CHECKED : BST_UNCHECKED);
+    auto field = [&](std::initializer_list<int> ids, AttachmentField f) {
+        const bool uses = kind && kind->uses(f);
+        for (int id : ids) {
+            ShowWindow(GetDlgItem(dlg, id), uses ? SW_SHOW : SW_HIDE);
+            EnableWindow(GetDlgItem(dlg, id), uses);
+        }
+    };
+    field({IDC_PE_HOST_LABEL, IDC_PE_HOST1}, kFieldHost);
+    field({IDC_PE_PORT_LABEL, IDC_PE_PORT1}, kFieldPort);
+    field({IDC_PE_DEV_LABEL, IDC_PE_DEV1, IDC_PE_DEV_HINT}, kFieldDeviceName);
+    field({IDC_PE_TLS1, IDC_PE_TLS_SETTINGS}, kFieldTls);
+    // Printer Settings moves up where the row above it is empty.
+    const bool second_row = kind && (kind->uses(kFieldDeviceName) || kind->uses(kFieldTls));
+    RECT at{187, second_row ? 38 : 20, 0, 0};
+    MapDialogRect(dlg, &at);
+    SetWindowPos(GetDlgItem(dlg, IDC_PE_PRINTER_SETTINGS), nullptr, at.left, at.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    profile_enable_settings(d);
 }
 
 // Read the fields into session d.session; false (with a message unless
 // quiet) when the port is invalid.
 bool profile_store_session(HWND owner, ProfileDlg& d, bool quiet) {
     const HWND dlg = d.page;
+    const Attachment* kind = d.p.attachment();
     ProfileSession s = d.p.session(d.session);
     s.host = trim(get_text(dlg, IDC_PE_HOST1));
     s.device_name = trim(get_text(dlg, IDC_PE_DEV1));
-    s.tls = checked(dlg, IDC_PE_TLS1);
+    s.tls = checked(dlg, IDC_PE_TLS1) && kind && kind->uses(kFieldTls);
+    if (kind) s.protocol = kind->id;
     const std::string port = trim(get_text(dlg, IDC_PE_PORT1));
     uint64_t v = 0;
-    if (port.empty()) v = s.tls ? 992 : 23;
+    if (port.empty() && kind && (s.tls ? kind->tls_port : kind->port)) v = s.tls ? kind->tls_port : kind->port;
+    else if (port.empty() && !s.used()) v = 0;
     else if (!parse_uint(port, v) || v == 0 || v > 65535) {
-        if (!quiet) error_box(owner, format("Session %zu: the port must be a number from 1 to 65535.", d.session + 1));
+        if (!quiet) error_box(owner,
+                      (d.p.whole_cable() ? std::string("The port") : format("Session %zu: the port", d.session + 1)) +
+                          " must be a number from 1 to 65535.");
         return false;
     }
     s.port = uint16_t(v);
@@ -863,6 +905,7 @@ bool profile_store_session(HWND owner, ProfileDlg& d, bool quiet) {
 // The session tabs: one per session of the selected terminal, and one for
 // each used session past them (so that it can be cleared).
 void profile_fill_sessions(HWND dlg, ProfileDlg& d) {
+    profile_fill_protocols(dlg, d);
     const HWND tabs = GetDlgItem(dlg, IDC_PE_SESSIONS);
     TabCtrl_DeleteAllItems(tabs);
     const size_t n = d.p.session_slots();
@@ -875,9 +918,20 @@ void profile_fill_sessions(HWND dlg, ProfileDlg& d) {
         SendMessageW(tabs, TCM_INSERTITEMW, WPARAM(i), reinterpret_cast<LPARAM>(&item));
     }
     profile_place_page(dlg, d);
-    if (d.session >= n) d.session = 0;
+    if (d.session >= n || d.p.whole_cable()) d.session = 0;
     TabCtrl_SetCurSel(tabs, int(d.session));
     profile_show_session(dlg, d);
+}
+
+// The mouse box follows the terminal type: a type without the
+// pointing-device port takes no mouse.
+void profile_fit_mouse(HWND dlg, ProfileDlg& d) {
+    const int m = combo_sel(dlg, IDC_PE_MODEL);
+    const bool port = m >= 0 && size_t(m) < d.choices.size() &&
+                      pointing_device_error(d.choices[size_t(m)].model->info(), "mouse").empty();
+    if (!port) d.p.pointing_device.clear();
+    EnableWindow(GetDlgItem(dlg, IDC_PE_MOUSE), port);
+    CheckDlgButton(dlg, IDC_PE_MOUSE, port && d.p.pointing_device == "mouse" ? BST_CHECKED : BST_UNCHECKED);
 }
 
 // Read the fields into d.p; false (with a message) when a port is invalid.
@@ -889,20 +943,8 @@ bool profile_read(HWND dlg, ProfileDlg& d, bool quiet) {
         d.p.phosphor = profile_phosphor(dlg, d);
     }
     d.p.crt = checked(dlg, IDC_PE_CRT);
+    d.p.pointing_device = checked(dlg, IDC_PE_MOUSE) ? "mouse" : "";
     return profile_store_session(dlg, d, quiet);
-}
-
-void profile_update_tls(HWND dlg, ProfileDlg& d) {
-    profile_store_session(dlg, d, true);
-    std::string which;
-    for (size_t i = 0; i < d.p.sessions.size(); ++i)
-        if (d.p.sessions[i].used() && d.p.sessions[i].tls)
-            which += which.empty() ? format("session %zu", i + 1) : format(", %zu", i + 1);
-    EnableWindow(GetDlgItem(dlg, IDC_PE_TLS_SETTINGS), !which.empty());
-    // Printer Settings is for a session that can be the printer (twinax units).
-    EnableWindow(GetDlgItem(dlg, IDC_PE_PRINTER_SETTINGS), d.p.session_kind(d.session) != SessionKind::Display);
-    set_text(dlg, IDC_PE_TLS_SUMMARY,
-             which.empty() ? std::string() : "TLS for " + which + ": " + tls_summary(d.p, *d.s) + ".");
 }
 
 INT_PTR CALLBACK profile_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
@@ -923,11 +965,11 @@ INT_PTR CALLBACK profile_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         profile_fill_models(dlg, *d, d->p.variant);
         profile_fill_phosphors(dlg, *d, d->p.phosphor);
         CheckDlgButton(dlg, IDC_PE_CRT, d->p.crt ? BST_CHECKED : BST_UNCHECKED);
+        profile_fit_mouse(dlg, *d);
         profile_make_page(dlg, *d);
         SendDlgItemMessageW(d->page, IDC_PE_DEV1, EM_LIMITTEXT, 10, 0);
         SendDlgItemMessageW(d->page, IDC_PE_PORT1, EM_LIMITTEXT, 5, 0);
         profile_fill_sessions(dlg, *d);
-        profile_update_tls(dlg, *d);
         return TRUE;
     }
     case WM_NOTIFY: {
@@ -943,7 +985,6 @@ INT_PTR CALLBACK profile_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             const int sel = TabCtrl_GetCurSel(nh->hwndFrom);
             d->session = sel < 0 ? 0 : size_t(sel);
             profile_show_session(dlg, *d);
-            profile_update_tls(dlg, *d);
             return TRUE;
         }
         break;
@@ -970,9 +1011,12 @@ INT_PTR CALLBACK profile_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             const TerminalChoice choice = d->choices[size_t(sel)];
             // The session tabs follow the terminal's sessions.
             auto follow = [&] {
+                // Keep a tick made before the type changed.
+                if (IsWindowEnabled(GetDlgItem(dlg, IDC_PE_MOUSE)))
+                    d->p.pointing_device = IsDlgButtonChecked(dlg, IDC_PE_MOUSE) == BST_CHECKED ? "mouse" : "";
+                profile_fit_mouse(dlg, *d);
                 profile_read(dlg, *d, true);
                 profile_fill_sessions(dlg, *d);
-                profile_update_tls(dlg, *d);
             };
             if (choice.ready) {
                 d->model_sel = sel;
@@ -995,19 +1039,33 @@ INT_PTR CALLBACK profile_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_PE_TLS1: {
             // Switch the session's conventional port along with TLS.
             const bool on = checked(d->page, IDC_PE_TLS1);
+            const Attachment* kind = d->p.attachment();
             const std::string port = trim(get_text(d->page, IDC_PE_PORT1));
-            if (port == (on ? "23" : "992")) set_text(d->page, IDC_PE_PORT1, on ? "992" : "23");
-            profile_update_tls(dlg, *d);
+            if (kind && port == std::to_string(on ? kind->port : kind->tls_port))
+                set_text(d->page, IDC_PE_PORT1, std::to_string(on ? kind->tls_port : kind->port));
+            profile_enable_settings(*d);
+            return TRUE;
+        }
+        case IDC_PE_PROTOCOL: {
+            if (HIWORD(wp) != CBN_SELCHANGE) break;
+            const int sel = combo_sel(dlg, IDC_PE_PROTOCOL);
+            if (sel < 0 || size_t(sel) >= d->kinds.size()) return TRUE;
+            profile_store_session(dlg, *d, true);
+            d->p.set_attachment(*d->kinds[size_t(sel)]);
+            profile_fill_sessions(dlg, *d);
             return TRUE;
         }
         case IDC_PE_TLS_SETTINGS:
-            profile_read(dlg, *d, true);
-            if (tls_settings_dialog(dlg, d->p, *d->s)) profile_update_tls(dlg, *d);
+            if (!profile_read(dlg, *d, false)) return TRUE;
+            tls_settings_dialog(dlg, d->p.session(d->session), format("TLS Settings: Session %zu", d->session + 1),
+                                *d->s);
             return TRUE;
         case IDC_PE_PRINTER_SETTINGS: {
             profile_read(dlg, *d, true);
             const Model* m = find_model(d->p.model);
-            printer_settings_dialog(dlg, d->p.session(d->session).printer, d->session,
+            printer_settings_dialog(dlg, d->p.session(d->session).printer,
+                                    d->p.whole_cable() ? "Printer Settings"
+                                                       : format("Printer Settings: Session %zu", d->session + 1),
                                     m && m->info().laserjet_printer);
             return TRUE;
         }
@@ -1035,7 +1093,7 @@ INT_PTR CALLBACK profile_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
 
 bool profile_editor_dialog(HWND owner, Profile& p, ProfileEditMode mode, const AppSettings& s,
                            const UserDirs& dirs, const std::string& title) {
-    ProfileDlg d{p, mode, &s, &dirs, title, {}, 0};
+    ProfileDlg d{p, mode, &s, &dirs, title, {}, 0, 0, nullptr, {}};
     if (DialogBoxParamW(instance(), MAKEINTRESOURCEW(IDD_PROFILE), owner, guarded_dialog<profile_proc>,
                         reinterpret_cast<LPARAM>(&d)) != IDOK)
         return false;
@@ -1435,9 +1493,16 @@ bool entry_dialog(HWND owner, KeymapEntry& e) {
 
 struct KeymapDlg {
     KeymapFile file;
+    std::vector<const KeymapTemplate*> choices;
 };
 
 void keymap_fill(HWND dlg, KeymapDlg& d, int select) {
+    d.choices = keymap_layout_choices(d.file.base);
+    SendDlgItemMessageW(dlg, IDC_KM_LAYOUT, CB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < d.choices.size(); ++i) {
+        combo_add(dlg, IDC_KM_LAYOUT, d.choices[i]->name);
+        if (find_keymap_template(d.file.base) == d.choices[i]) combo_set_sel(dlg, IDC_KM_LAYOUT, int(i));
+    }
     HWND lv = GetDlgItem(dlg, IDC_KM_LIST);
     ListView_DeleteAllItems(lv);
     int row = 0;
@@ -1501,17 +1566,21 @@ INT_PTR CALLBACK keymap_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             d->file.entries.erase(d->file.entries.begin() + sel);
             keymap_fill(dlg, *d, sel);
             return TRUE;
+        case IDC_KM_LAYOUT: {
+            if (HIWORD(wp) != CBN_SELCHANGE) break;
+            const int i = combo_sel(dlg, IDC_KM_LAYOUT);
+            if (i < 0 || size_t(i) >= d->choices.size()) return TRUE;
+            d->file.base = d->choices[size_t(i)]->id;
+            keymap_fill(dlg, *d, sel);
+            return TRUE;
+        }
         case IDC_KM_RESET:
-            if (message_box(dlg, "Replace the keymap with the default IBM Personal Communications (PCOMM) layout?",
+            if (message_box(dlg,
+                            "Restore the default keymap? Your changes are removed and the layout becomes IBM "
+                            "Personal Communications.",
                             MB_YESNO | MB_ICONQUESTION) != IDYES)
                 return TRUE;
-            d->file = pcomm_keymap_file();
-            keymap_fill(dlg, *d, 0);
-            return TRUE;
-        case IDC_KM_TN5250:
-            if (message_box(dlg, "Replace the keymap with the tn5250 layout?", MB_YESNO | MB_ICONQUESTION) != IDYES)
-                return TRUE;
-            d->file = tn5250_keymap_file();
+            d->file = KeymapFile();   // base "pcomm", no changes
             keymap_fill(dlg, *d, 0);
             return TRUE;
         case IDOK:
@@ -1530,7 +1599,7 @@ INT_PTR CALLBACK keymap_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 bool keymap_dialog(HWND owner, KeymapFile& file) {
-    KeymapDlg d{file};
+    KeymapDlg d{file, {}};
     if (DialogBoxParamW(instance(), MAKEINTRESOURCEW(IDD_KEYMAP), owner, guarded_dialog<keymap_proc>,
                         reinterpret_cast<LPARAM>(&d)) != IDOK)
         return false;

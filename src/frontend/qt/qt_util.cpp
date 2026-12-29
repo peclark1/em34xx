@@ -2,9 +2,16 @@
 #include "frontend/qt/qt_util.hpp"
 
 #include <QDesktopServices>
+#include <QFile>
+#include <QGuiApplication>
+#include <QIconEngine>
 #include <QLabel>
+#include <QLibraryInfo>
+#include <QPainter>
+#include <QPalette>
 #include <QStandardPaths>
 #include <QUrl>
+#include <QVersionNumber>
 #include <QWidget>
 
 #include <cstdlib>
@@ -21,6 +28,57 @@ int show_box(QWidget* owner, QMessageBox::Icon icon, const std::string& text, QM
     box.setDefaultButton(def);
     box.setTextFormat(Qt::PlainText);
     return box.exec();
+}
+
+// A glyph's light-theme and dark-theme drawings, picked when it is drawn by
+// the application palette, so a theme changed while em34xx runs is followed
+// by every widget that repaints.
+class GlyphEngine : public QIconEngine {
+public:
+    GlyphEngine(QIcon light, QIcon dark) : light_(std::move(light)), dark_(std::move(dark)) {}
+    void paint(QPainter* p, const QRect& r, QIcon::Mode mode, QIcon::State state) override {
+        current().paint(p, r, Qt::AlignCenter, mode, state);
+    }
+    // QIcon calls this for a pixmap at a device pixel ratio of 1. Asked
+    // without a ratio, the inner icon would use the application's, the
+    // largest of all screens, and hand a 1x screen a drawing twice the size.
+    QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override {
+        return current().pixmap(size, 1.0, mode, state);
+    }
+    QPixmap scaledPixmap(const QSize& size, QIcon::Mode mode, QIcon::State state, qreal scale) override {
+        // Before Qt 6.8, QIcon::pixmap(size, scale) hands its engine the
+        // size in device pixels (size * scale); from 6.8, unscaled. Passed on
+        // as it is, the inner icon would scale it again and pick a larger
+        // drawing scaled down instead of the pixel-exact one. The Qt that
+        // calls this is the one loaded, not the one em34xx was built against.
+        const QSize logical = scale > 0 && !qt_passes_logical_size() ? (QSizeF(size) / scale).toSize() : size;
+        return current().pixmap(logical, scale, mode, state);
+    }
+    QSize actualSize(const QSize& size, QIcon::Mode mode, QIcon::State state) override {
+        return current().actualSize(size, mode, state);
+    }
+    QList<QSize> availableSizes(QIcon::Mode mode, QIcon::State state) override {
+        return current().availableSizes(mode, state);
+    }
+    QIconEngine* clone() const override { return new GlyphEngine(light_, dark_); }
+    QString key() const override { return QStringLiteral("em34xx-glyph"); }
+
+private:
+    static bool qt_passes_logical_size() {
+        static const bool logical = QLibraryInfo::version() >= QVersionNumber(6, 8);
+        return logical;
+    }
+    const QIcon& current() const {
+        return QGuiApplication::palette().color(QPalette::Window).lightness() < 128 ? dark_ : light_;
+    }
+    QIcon light_, dark_;
+};
+
+QIcon glyph_sizes(const QString& name) {
+    QIcon icon;
+    for (int size : {16, 24, 32, 48})
+        icon.addFile(QStringLiteral(":/glyphs/%1-%2.png").arg(name).arg(size), QSize(size, size));
+    return icon;
 }
 
 } // namespace
@@ -73,10 +131,9 @@ void open_with_desktop(QWidget* owner, const std::string& path) {
 }
 
 QIcon glyph(const char* name) {
-    QIcon icon;
-    for (int size : {16, 24, 32, 48})
-        icon.addFile(QStringLiteral(":/glyphs/%1-%2.png").arg(qs(name)).arg(size), QSize(size, size));
-    return icon;
+    const QString light = qs(name), dark = light + QStringLiteral("-dark");
+    if (!QFile::exists(QStringLiteral(":/glyphs/%1-16.png").arg(dark))) return glyph_sizes(light);
+    return QIcon(new GlyphEngine(glyph_sizes(light), glyph_sizes(dark)));
 }
 
 } // namespace em34xx::qt

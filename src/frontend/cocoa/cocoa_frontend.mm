@@ -203,12 +203,10 @@ std::string foreign_profile_details(const std::string& path, const Profile& p) {
         const ProfileSession& ps = p.sessions[i];
         if (!ps.used()) continue;
         text += format("\nSession %u: %s:%u - ", unsigned(i + 1), printable(ps.host).c_str(), unsigned(ps.port));
-        const std::string pin = !ps.cert_sha256.empty()                      ? ps.cert_sha256
-                                : p.tls_mode == ProfileTlsMode::Fingerprint ? p.tls_cert_sha256
-                                                                            : std::string();
         if (!ps.tls) text += "TLS off (plain telnet, not encrypted)";
-        else if (p.tls_mode == ProfileTlsMode::AcceptAll) text += "TLS, certificate NOT VERIFIED";
-        else if (!pin.empty()) text += "TLS, only the certificate with SHA-256 " + printable(pin);
+        else if (ps.tls_mode == ProfileTlsMode::AcceptAll) text += "TLS, certificate NOT VERIFIED";
+        else if (ps.tls_mode == ProfileTlsMode::Fingerprint)
+            text += "TLS, only the certificate with SHA-256 " + printable(ps.cert_sha256);
         else text += "TLS, verified";
     }
     text += "\n\nA profile from someone else can connect you to a system that imitates your sign-on screen, and "
@@ -360,6 +358,8 @@ private:
 - (void)setKeymapSpec:(const std::string&)spec;
 // The burn-in setting or the tube changed: draw the picture again.
 - (void)tubeChanged;
+// Settings > Sound changed.
+- (void)setSound:(bool)on;
 - (void)displayChanged;
 - (void)titleChanged;
 - (void)quitRequested;
@@ -368,8 +368,19 @@ private:
 - (void)keyEvent:(NSEvent*)e down:(bool)down;
 - (void)flagsEvent:(NSEvent*)e;
 - (void)releaseKeys;
+// The terminal's own pointing device (Profile::pointing_device), from the
+// view's mouse events.
+- (void)mouseMovedTo:(NSEvent*)e;
+- (void)mouseButton:(NSEvent*)e bit:(unsigned)bit down:(bool)down;
+- (void)mouseLeft;
+// Whether the host's mouse is the terminal's (a mouse is plugged in), a
+// text selection is being dragged, and the terminal's buttons held down.
+- (bool)terminalMouse;
+- (bool)selecting;
+- (unsigned)mouseButtons;
 - (void)pasteClipboard:(BOOL)fields;
 - (void)copyScreen:(bool)entire;
+- (void)copyImage;
 - (void)selectAllText;
 - (void)selectMouse:(NSPoint)p phase:(int)phase;
 - (void)clearSelection;
@@ -399,6 +410,10 @@ private:
 - (void)copyScreenText:(id)sender {
     (void)sender;
     [self.controller copyScreen:true];
+}
+- (void)copyScreenImage:(id)sender {
+    (void)sender;
+    [self.controller copyImage];
 }
 - (void)selectAll:(id)sender {
     (void)sender;
@@ -432,9 +447,28 @@ private:
     [super viewDidChangeBackingProperties];
     [self.controller viewResized];
 }
+// The mouse selects text, unless the profile plugs a mouse into the
+// terminal (Profile::pointing_device; docs/frontend-cocoa.md, "Mouse").
+// Then the host's mouse is that mouse: its pointer follows the host's over
+// the picture and the buttons go to it (a double click arrives as two
+// presses, as the terminal times its own); Shift+drag selects text and
+// Shift+right click opens the menu.
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea* a in self.trackingAreas) [self removeTrackingArea:a];
+    [self addTrackingArea:[[NSTrackingArea alloc]
+                              initWithRect:NSZeroRect
+                                   options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
+                                           NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+                                     owner:self
+                                  userInfo:nil]];
+}
+- (bool)buttonsToTerminal:(NSEvent*)e {
+    return [self.controller terminalMouse] && !(e.modifierFlags & NSEventModifierFlagShift);
+}
 // AppKit opens this native contextual menu on a secondary click.
 - (NSMenu*)menuForEvent:(NSEvent*)event {
-    (void)event;
+    if ([self buttonsToTerminal:event]) return nil;
     [self.window makeFirstResponder:self];
     [self.controller releaseKeys];
     NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
@@ -448,18 +482,54 @@ private:
     add(@"Paste Fields", @selector(pasteFields:));
     [menu addItem:NSMenuItem.separatorItem];
     add(@"Copy Screen", @selector(copyScreenText:));
+    add(@"Copy Screen as Image", @selector(copyScreenImage:));
     add(@"Select All", @selector(selectAll:));
     return menu;
 }
+- (void)mouseMoved:(NSEvent*)e {
+    [self.controller mouseMovedTo:e];
+}
+- (void)rightMouseDragged:(NSEvent*)e {
+    [self.controller mouseMovedTo:e];
+}
+- (void)otherMouseDragged:(NSEvent*)e {
+    [self.controller mouseMovedTo:e];
+}
+- (void)mouseExited:(NSEvent*)e {
+    (void)e;
+    [self.controller mouseLeft];
+}
 - (void)mouseDown:(NSEvent*)e {
     [self.window makeFirstResponder:self];
-    [self.controller selectMouse:[self convertPoint:e.locationInWindow fromView:nil] phase:0];
+    if ([self buttonsToTerminal:e]) [self.controller mouseButton:e bit:1 down:true];
+    else [self.controller selectMouse:[self convertPoint:e.locationInWindow fromView:nil] phase:0];
 }
 - (void)mouseDragged:(NSEvent*)e {
-    [self.controller selectMouse:[self convertPoint:e.locationInWindow fromView:nil] phase:1];
+    if ([self.controller selecting])
+        [self.controller selectMouse:[self convertPoint:e.locationInWindow fromView:nil] phase:1];
+    else
+        [self.controller mouseMovedTo:e];
 }
 - (void)mouseUp:(NSEvent*)e {
-    [self.controller selectMouse:[self convertPoint:e.locationInWindow fromView:nil] phase:2];
+    if ([self.controller selecting])
+        [self.controller selectMouse:[self convertPoint:e.locationInWindow fromView:nil] phase:2];
+    else
+        [self.controller mouseButton:e bit:1 down:false];
+}
+- (void)rightMouseDown:(NSEvent*)e {
+    [self.window makeFirstResponder:self];
+    if ([self buttonsToTerminal:e]) [self.controller mouseButton:e bit:2 down:true];
+    else [super rightMouseDown:e];   // the menu (menuForEvent:)
+}
+- (void)rightMouseUp:(NSEvent*)e {
+    if ([self.controller mouseButtons] & 2) [self.controller mouseButton:e bit:2 down:false];
+    else [super rightMouseUp:e];
+}
+- (void)otherMouseDown:(NSEvent*)e {
+    if (e.buttonNumber == 2 && [self.controller terminalMouse]) [self.controller mouseButton:e bit:4 down:true];
+}
+- (void)otherMouseUp:(NSEvent*)e {
+    if (e.buttonNumber == 2) [self.controller mouseButton:e bit:4 down:false];
 }
 @end
 
@@ -507,6 +577,8 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
     std::shared_ptr<std::atomic<bool>> _displayPending;
 
     std::set<uint32_t> _held;
+    unsigned _mouseButtons;   // 1 left, 2 right, 4 middle, as sent
+    bool _overPicture;        // the host's pointer, as last seen
     std::shared_ptr<TrustQueue> _trust;
     bool _showingTrust;
     unsigned _trustStation;
@@ -779,6 +851,10 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
     [self scheduleRender];
 }
 
+- (void)setSound:(bool)on {
+    if (_appOwner) _app->set_sound(on);
+}
+
 - (void)shutdownTerminal {
     if (!_appOwner) return;
     // The tray window uses this terminal's Application: it goes first.
@@ -966,8 +1042,81 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
     });
 }
 
+// A view point as fractions of the display raster: the picture is drawn in
+// _imgRect (view points, y up), the raster inside the tube's border
+// (Framebuffer::border_x/y). False outside the raster.
+- (bool)rasterPoint:(NSEvent*)e fx:(double*)fx fy:(double*)fy {
+    if (_imgRect.size.width <= 0 || _imgRect.size.height <= 0 || _fb.width <= 0 || _fb.height <= 0) return false;
+    const NSPoint p = [_view convertPoint:e.locationInWindow fromView:nil];
+    const double ox = (p.x - _imgRect.origin.x) / _imgRect.size.width;
+    const double oy = (NSMaxY(_imgRect) - p.y) / _imgRect.size.height;   // from the top
+    *fx = (ox - _fb.border_x) / (1.0 - 2.0 * _fb.border_x);
+    *fy = (oy - _fb.border_y) / (1.0 - 2.0 * _fb.border_y);
+    return *fx >= 0.0 && *fx < 1.0 && *fy >= 0.0 && *fy < 1.0;
+}
+
+- (bool)terminalMouse {
+    return _emu && _emu->with_machine([](Machine& m) { return m.pointer() != nullptr; });
+}
+
+- (bool)selecting {
+    return _selection.dragging();
+}
+
+- (unsigned)mouseButtons {
+    return _mouseButtons;
+}
+
+- (void)mouseLeft {
+    if (!_overPicture || !_emu) return;
+    _overPicture = false;
+    _emu->with_machine([&](Machine& m) {
+        if (PointerSink* p = m.pointer()) p->pointer_left();
+    });
+}
+
+- (void)mouseMovedTo:(NSEvent*)e {
+    if (!_emu) return;
+    double fx = 0.0, fy = 0.0;
+    if (![self rasterPoint:e fx:&fx fy:&fy]) {
+        [self mouseLeft];   // onto the border, or past the picture's edge
+        return;
+    }
+    _overPicture = true;
+    const unsigned buttons = _mouseButtons;
+    _emu->with_machine([&](Machine& m) {
+        if (PointerSink* p = m.pointer()) p->pointer_at(fx, fy, buttons);
+    });
+}
+
+// A press outside the picture is not passed on; a release always is.
+- (void)mouseButton:(NSEvent*)e bit:(unsigned)bit down:(bool)down {
+    if (!_emu) return;
+    double fx = 0.0, fy = 0.0;
+    const bool inside = [self rasterPoint:e fx:&fx fy:&fy];
+    if (down && !inside) return;
+    if (!down && !(_mouseButtons & bit)) return;
+    if (down) _mouseButtons |= bit;
+    else _mouseButtons &= ~bit;
+    const unsigned buttons = _mouseButtons;
+    _emu->with_machine([&](Machine& m) {
+        PointerSink* p = m.pointer();
+        if (!p) return;
+        if (inside) p->pointer_at(fx, fy, buttons);
+        else p->pointer_event(0, 0, buttons);
+    });
+}
+
 - (void)releaseKeys {
     [self cancelPaste];
+    if (_mouseButtons && _emu) {
+        // The view lost the focus with buttons down: they must not stay
+        // pressed in the terminal.
+        _mouseButtons = 0;
+        _emu->with_machine([&](Machine& m) {
+            if (PointerSink* p = m.pointer()) p->pointer_event(0, 0, 0);
+        });
+    }
     if (_held.empty() || !_emu) return;
     const std::set<uint32_t> held = _held;
     _held.clear();
@@ -1038,6 +1187,34 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
         [pb clearContents];
         if (![pb setString:ns(*text) forType:NSPasteboardTypeString])
             error_alert(_win, "Cannot copy screen text.");
+    });
+}
+
+// The picture as drawn (status row and cursor included, no selection), as PNG
+// and TIFF.
+- (void)copyImage {
+    guarded([&] {
+        [self releaseKeys];
+        if (_imgW <= 0 || _imgH <= 0 || _image.size() < size_t(_imgW) * size_t(_imgH)) {
+            error_alert(_win, "There is no screen picture to copy.");
+            return;
+        }
+        CGDataProviderRef data =
+            CGDataProviderCreateWithData(nullptr, _image.data(), size_t(_imgW) * size_t(_imgH) * 4, nullptr);
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGImageRef img = CGImageCreate(size_t(_imgW), size_t(_imgH), 8, 32, size_t(_imgW) * 4, rgb,
+                                       kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little, data, nullptr,
+                                       false, kCGRenderingIntentDefault);
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
+        NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        NSData* tiff = rep.TIFFRepresentation;
+        CGImageRelease(img);
+        CGColorSpaceRelease(rgb);
+        CGDataProviderRelease(data);
+        NSPasteboard* pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        if (!png || ![pb setData:png forType:NSPasteboardTypePNG] || (tiff && ![pb setData:tiff forType:NSPasteboardTypeTIFF]))
+            error_alert(_win, "Cannot copy the screen picture.");
     });
 }
 
@@ -1126,12 +1303,13 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
     return _app->host_link().bridging();
 }
 
-- (std::string)tlsStateText:(const TwinaxSessionStatus*)s {
-    if (_cur.p.tls_mode == ProfileTlsMode::AcceptAll) return "TLS, certificate not verified";
+- (std::string)tlsStateText:(unsigned)i status:(const TwinaxSessionStatus*)s {
+    const ProfileTlsMode mode = _cur.p.session(i).tls_mode;
+    if (mode == ProfileTlsMode::AcceptAll) return "TLS, certificate not verified";
     if (!s || !s->connected) return "TLS";
     if (s->address < Profile::kMaxSessions && _cur.overridden[s->address])
         return "TLS, certificate NOT VALID (accepted for this connection)";
-    switch (_cur.p.tls_mode) {
+    switch (mode) {
     case ProfileTlsMode::System: return _cur.accepted_once ? "TLS, certificate accepted once" : "TLS, verified";
     case ProfileTlsMode::AcceptAll: break;
     case ProfileTlsMode::Fingerprint:
@@ -1153,7 +1331,7 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
         if (x.address == i) s = &x;
     }
     const bool tls = s ? s->tls : ps.tls;
-    ind.lock = !tls ? Lock::Open : _cur.p.tls_mode == ProfileTlsMode::AcceptAll ? Lock::ClosedDim : Lock::Closed;
+    ind.lock = !tls ? Lock::Open : ps.tls_mode == ProfileTlsMode::AcceptAll ? Lock::ClosedDim : Lock::Closed;
     std::string state;
     if (_showingTrust && _trustStation == i) {
         ind.orb = Orb::Orange;
@@ -1175,7 +1353,7 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
         state = s->state.empty() ? "connecting" : s->state;
     }
     const std::string peer = s && !s->peer.empty() ? s->peer : format("%s:%u", ps.host.c_str(), unsigned(ps.port));
-    ind.tip = label + (s && s->printer ? " (printer)" : "") + ": " + peer + "\n" + state + "\n" + (tls ? [self tlsStateText:s] : "TLS off (plain telnet)");
+    ind.tip = label + (s && s->printer ? " (printer)" : "") + ": " + peer + "\n" + state + "\n" + (tls ? [self tlsStateText:i status:s] : "TLS off (plain telnet)");
     return ind;
 }
 
@@ -1369,14 +1547,24 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
     return ensure_model_roms(_win, [self dirs], *model, what, &model->variant_named(p.variant)) ? model : nullptr;
 }
 
+// The running terminal's pointing device as a profile names it ("" = none).
+- (std::string)pointingDevice {
+    const std::string d = _emu->with_machine([](Machine& m) { return m.options().pointing_device; });
+    return d == "none" ? std::string() : d;
+}
+
 // Restart the emulator as the profile's model when it is another one:
 // 0 = the same model, 1 = switched, -1 = not possible (after an alert).
 - (int)switchModel:(const Profile&)p {
     // The same unit: the model and its variant (a profile that names none
     // means the model's first).
+    // A mouse is plugged in or out with the terminal off: that is a
+    // restart too.
     Profile want = p;
     want.normalize();
-    if (want.model == _modelName && want.variant == _app->variant().id) return 0;
+    if (want.model == _modelName && want.variant == _app->variant().id &&
+        want.pointing_device == [self pointingDevice])
+        return 0;
     const Model* model = [self profileModel:p what:"This connection"];
     if (!model) return -1;
     // The new terminal as the profile describes it, with its own
@@ -1384,6 +1572,7 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
     TerminalOptions options = _emu->with_machine([](Machine& m) { return m.options(); });
     options.variant = want.variant;
     options.phosphor = want.phosphor;
+    options.pointing_device = want.pointing_device.empty() ? "none" : want.pointing_device;
     // A variant with its own firmware keeps its own (Model::storage_name).
     const std::string stored_as = model->storage_name(model->variant_named(want.variant));
     options.nvram_path = [self dirs].nvram_file(stored_as);
@@ -1495,15 +1684,23 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
         // Another terminal type (model or variant): it needs its ROM images
         // and a restart; refused or not possible, the terminal stays and
         // the other changes apply. The CRT type of a monochrome unit
-        // changes at once.
-        if ((p.model != _modelName || p.variant != _app->variant().id) &&
+        // changes at once. A mouse plugged in or out restarts it too.
+        const bool newType = p.model != _modelName || p.variant != _app->variant().id;
+        const bool newPointer = p.pointing_device != [self pointingDevice];
+        if ((newType || newPointer) &&
             (![self profileModel:p what:"This connection"] ||
-             !ask(_win, "Change the terminal type to IBM " + p.variant + "?",
-                  "The terminal restarts and reconnects.", "Restart",
-                  "Keep the IBM " + _app->variant().id, NSAlertStyleWarning))) {
+             !(newType ? ask(_win, "Change the terminal type to IBM " + p.variant + "?",
+                             "The terminal restarts and reconnects.", "Restart",
+                             "Keep the IBM " + _app->variant().id, NSAlertStyleWarning)
+                       : ask(_win,
+                             p.pointing_device.empty() ? "Unplug the terminal's mouse?"
+                                                       : "Plug a mouse into the terminal?",
+                             "The terminal restarts and reconnects.", "Restart", "Cancel",
+                             NSAlertStyleWarning)))) {
             p.model = old.model;
             p.variant = old.variant;
             p.phosphor = old.phosphor;
+            p.pointing_device = old.pointing_device;
             p.normalize();
         }
         Profile same_terminal = old;
@@ -1511,6 +1708,7 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
         same_terminal.variant = p.variant;
         same_terminal.phosphor = p.phosphor;
         same_terminal.crt = p.crt;
+        same_terminal.pointing_device = p.pointing_device;
         // Printer settings only change how the output tray shows printouts.
         bool printer_changed = false;
         for (size_t i = 0; i < std::min(same_terminal.sessions.size(), p.sessions.size()); ++i) {
@@ -1524,6 +1722,7 @@ static NSToolbarItemIdentifier const kTbTermKeys = @"termkeys";
             p.model = old.model;
             p.variant = old.variant;
             p.phosphor = old.phosphor;
+            p.pointing_device = old.pointing_device;
         }
         bool rebuilt = false;
         if (![self applyTerminalSettings:p rebuilt:rebuilt]) p.phosphor = _app->config().terminal.phosphor;
@@ -1962,6 +2161,7 @@ void CocoaFrontend::changed() {
     [self add:@"Cut" action:@selector(cut:) key:@"x" to:edit];
     [self add:@"Copy" action:@selector(copy:) key:@"c" to:edit];
     [self add:@"Copy Screen" action:@selector(copyScreenText:) key:nil to:edit];
+    [self add:@"Copy Screen as Image" action:@selector(copyScreenImage:) key:nil to:edit];
     [self add:@"Paste" action:@selector(paste:) key:@"v" to:edit];
     [self add:@"Paste Fields" action:@selector(pasteFields:) key:nil to:edit];
     [self add:@"Select All" action:@selector(selectAll:) key:@"a" to:edit];
@@ -2284,6 +2484,7 @@ void CocoaFrontend::changed() {
         args.push_back(log_file);
     }
     if (!start.crt) args.push_back("--no-crt");
+    if (!L.settings.sound) args.push_back("--no-sound");
     if (start.model == model->info().name && !start.phosphor.empty() && variant->phosphor(start.phosphor)) {
         args.push_back("--phosphor");
         args.push_back(start.phosphor);
@@ -2521,6 +2722,8 @@ void CocoaFrontend::changed() {
             const AppSettings& now = d->_launch->settings;
             if (now.burn_in != before.burn_in)
                 for (EMMainController* t in d->_terminals) [t tubeChanged];
+            if (now.sound != before.sound)
+                for (EMMainController* t in d->_terminals) [t setSound:now.sound];
             std::string error;
             if (!save_settings(d->_launch->dirs->settings_file(), now, error))
                 error_alert(nil, "Cannot save the settings", error);
@@ -2565,7 +2768,9 @@ void CocoaFrontend::changed() {
         EMMainController* front = [self frontTerminal];
         [front releaseKeys];
         const UserDirs& dirs = *_launch->dirs;
-        KeymapFile file = mac_keymap_file();
+        KeymapFile defaults;
+        defaults.base = "mac";
+        KeymapFile file = defaults;
         std::string text, error;
         std::error_code ec;
         if (std::filesystem::exists(std::filesystem::u8path(dirs.keymap_file()), ec)) {
@@ -2573,10 +2778,11 @@ void CocoaFrontend::changed() {
                 !parse_keymap_file(text, dirs.keymap_file(), file, error)) {
                 error_alert(front.window, "The keymap file cannot be read",
                             error + "\n\nThe keymap editor starts from the default keymap.");
-                file = mac_keymap_file();
+                file = defaults;
             }
+            simplify_keymap_file(file);   // a full copy, as saved before layouts
         }
-        if (!keymap_dialog(front.window, file, mac_keymap_file())) return;
+        if (!keymap_dialog(front.window, file, defaults)) return;
         if (!write_text_file(dirs.keymap_file(),
                              keymap_file_to_toml(file, "em34xx host keymap (written by em34xx.app; "
                                                        "docs/keyboard.md).\nApplies to every profile."),

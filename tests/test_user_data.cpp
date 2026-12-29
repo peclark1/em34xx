@@ -319,16 +319,19 @@ TEST_CASE("settings: defaults, round trip, tolerance") {
     CHECK(s.zoom == 1.0);
     CHECK_FALSE(s.window.valid);
     CHECK(s.burn_in == BurnSpeed::Slow);   // on unless turned off
+    CHECK(s.sound);
 
     s.startup_open = true;
     s.startup_profile = "PUB400";
     s.tls_min_version = TlsVersion::Tls1_0;
     s.zoom = 1.5;
     s.burn_in = BurnSpeed::Off;
+    s.sound = false;
     s.window = {true, -20, 30, 1024, 800, true};
     AppSettings back;
     REQUIRE(parse_settings(settings_to_toml(s), "rt", back, err));
     CHECK(back.burn_in == BurnSpeed::Off);
+    CHECK_FALSE(back.sound);
     CHECK(back.startup_open);
     CHECK(back.startup_profile == "PUB400");
     CHECK(back.tls_min_version == TlsVersion::Tls1_0);
@@ -357,10 +360,9 @@ TEST_CASE("profile: TOML round trip and validation") {
     p.model = "3477";
     p.phosphor = "amber";
     p.crt = false;
-    p.tls_mode = ProfileTlsMode::Fingerprint;
-    p.tls_cert_sha256 = format_sha256_fingerprint(digest(1));
-    p.tls_min_version = "1.1";
-    p.session(0) = {"pub400.com", 992, "QPADEV0001", "", true, {}};
+    p.session(0) = {"pub400.com", 992, "QPADEV0001", format_sha256_fingerprint(digest(1)), true, {}};
+    p.session(0).tls_mode = ProfileTlsMode::Fingerprint;
+    p.session(0).tls_min_version = "1.1";
     p.session(1) = {"other.example", 9992, "", format_sha256_fingerprint(digest(9)), false, {}};
     CHECK(p.validate().empty());
     const std::string text = profile_to_toml(p);
@@ -399,14 +401,15 @@ TEST_CASE("profile: TOML round trip and validation") {
     bad.session(0).host.clear();
     CHECK(bad.validate().find("session 1") != std::string::npos);
     bad = one;
-    bad.tls_mode = ProfileTlsMode::Fingerprint;
+    bad.session(0).tls_mode = ProfileTlsMode::Fingerprint;
     CHECK(bad.validate().empty());   // no session uses TLS
     bad.session(0).tls = true;
     CHECK_FALSE(bad.validate().empty());
-    bad.tls_cert_sha256 = "zz";
+    bad.session(0).cert_sha256 = "zz";
     CHECK_FALSE(bad.validate().empty());
     bad = one;
-    bad.tls_min_version = "1.9";
+    bad.session(0).tls = true;
+    bad.session(0).tls_min_version = "1.9";
     CHECK_FALSE(bad.validate().empty());
     bad = one;
     bad.session(0).device_name = "ELEVENCHARS";
@@ -491,6 +494,107 @@ TEST_CASE("profile: a session's printer settings") {
     CHECK(p.validate().find("font") != std::string::npos);
 }
 
+TEST_CASE("profile: a mouse on the terminal's pointing-device port") {
+    Profile p;
+    p.model = "3487";
+    p.session(0).host = "slonky";
+    CHECK(profile_to_toml(p).find("pointing_device") == std::string::npos);   // none is not written
+
+    p.pointing_device = "mouse";
+    CHECK(p.validate().empty());
+    const std::string text = profile_to_toml(p);
+    CHECK(text.find("pointing_device = 'mouse'") != std::string::npos);
+    Profile back;
+    std::string error;
+    REQUIRE(parse_profile(text, "x", back, error));
+    CHECK(back.pointing_device == "mouse");
+    CHECK(back == p);
+    Profile none = p;
+    none.pointing_device.clear();
+    CHECK(none != p);
+
+    // "none" is no device; a model without the port, or another device, is
+    // not a valid profile.
+    REQUIRE(parse_profile("model = '3487'\npointing_device = 'none'\n[[session]]\nhost = 'slonky'\n", "x", back,
+                          error));
+    CHECK(back.pointing_device.empty());
+    p.model = "3477";
+    p.variant.clear();
+    CHECK(p.validate().find("pointing-device port") != std::string::npos);
+    p.model = "3486";
+    p.pointing_device = "light pen";
+    CHECK(p.validate().find("light pen") != std::string::npos);
+}
+
+TEST_CASE("profile: TLS settings per session") {
+    AppConfig base;
+    base.model = "3477";
+    AppConfig c;
+    Profile back;
+    std::string err;
+    auto session2 = [&](const Profile& p) {
+        REQUIRE(profile_connect_config(p, base, TlsVersion::Tls1_2, c, err));
+        TelnetConfig cfg = c.tn5250;
+        apply_station_tls(cfg, c.twinax.stations.at(1));
+        return cfg;
+    };
+    const std::string pin1 = format_sha256_fingerprint(digest(1)), pin2 = format_sha256_fingerprint(digest(2));
+    Profile p;
+    p.session(0) = {"a.example", 992, "", "", true, {}};
+    p.session(1) = {"b.example", 992, "", "", true, {}};
+
+    // The same settings: as before, readable by older versions.
+    p.session(0).tls_min_version = p.session(1).tls_min_version = "1.0";
+    CHECK(profile_to_toml(p).find("format = 3") != std::string::npos);
+    REQUIRE(parse_profile(profile_to_toml(p), "same", back, err));
+    CHECK(back == p);
+    CHECK(session2(back).tls_min_version == TlsVersion::Tls1_0);
+
+    // Session 1 accepts anything, session 2 verifies: nothing carries over,
+    // and an older version, which would apply [tls] to both, refuses it.
+    p.session(0).tls_mode = ProfileTlsMode::AcceptAll;
+    p.session(1).tls_min_version.clear();
+    CHECK(profile_to_toml(p).find("format = 5") != std::string::npos);
+    REQUIRE(parse_profile(profile_to_toml(p), "differ", back, err));
+    CHECK(back == p);
+    TelnetConfig s2 = session2(back);
+    CHECK(c.tn5250.tls_verify == TlsVerify::None);
+    CHECK(c.tn5250.tls_min_version == TlsVersion::Tls1_0);
+    CHECK(s2.tls_verify == TlsVerify::System);
+    CHECK(s2.tls_min_version == TlsVersion::Tls1_2);
+    // A pin on session 1 is not session 2's either.
+    p.session(0).tls_mode = ProfileTlsMode::Fingerprint;
+    p.session(0).cert_sha256 = pin1;
+    s2 = session2(p);
+    CHECK(c.tn5250.tls_cert_sha256 == pin1);
+    CHECK(s2.tls_cert_sha256.empty());
+    p.session(1).tls_mode = ProfileTlsMode::AcceptAll;
+    s2 = session2(p);
+    CHECK(s2.tls_verify == TlsVerify::None);
+    CHECK(s2.tls_cert_sha256.empty());
+    // Only another certificate: what older versions know as well.
+    p.session(1).tls_mode = ProfileTlsMode::Fingerprint;
+    p.session(1).cert_sha256 = pin2;
+    p.session(1).tls_min_version = "1.0";
+    CHECK(profile_to_toml(p).find("format = 3") != std::string::npos);
+    REQUIRE(parse_profile(profile_to_toml(p), "pins", back, err));
+    CHECK(back == p);
+    CHECK(session2(back).tls_cert_sha256 == pin2);
+
+    // An older file: [tls] is every TLS session's, a session's own
+    // certificate wins, and a session without TLS starts from the defaults.
+    REQUIRE(parse_profile("format = 3\nmodel = \"3486\"\n[tls]\nverify = \"none\"\nmin_version = \"1.1\"\n"
+                          "[[session]]\nhost = \"a\"\ntls = true\n[[session]]\nhost = \"b\"\ntls = true\n"
+                          "cert_sha256 = \"" + pin2 + "\"\n[[session]]\nhost = \"c\"\ntls = false\n",
+                          "old", back, err));
+    CHECK(back.session(0).tls_mode == ProfileTlsMode::AcceptAll);
+    CHECK(back.session(1).tls_mode == ProfileTlsMode::Fingerprint);
+    CHECK(back.session(1).cert_sha256 == pin2);
+    CHECK(back.session(1).tls_min_version == "1.1");
+    CHECK(back.session(2).tls_mode == ProfileTlsMode::System);
+    CHECK_FALSE(parse_profile("[[session]]\nhost = \"a\"\ntls = true\ntls_verify = \"maybe\"\n", "v", back, err));
+}
+
 TEST_CASE("profile: the connect configuration and trusting a certificate") {
     AppConfig base;
     base.model = "3477";
@@ -499,17 +603,17 @@ TEST_CASE("profile: the connect configuration and trusting a certificate") {
     AppConfig c;
     std::string err;
     REQUIRE(profile_connect_config(p, base, TlsVersion::Tls1_2, c, err));
-    CHECK(c.twinax.host == TwinaxHostKind::Tn5250);
+    CHECK(c.attachment == "tn5250");
     REQUIRE(c.twinax.stations.size() == 1);
     CHECK(c.twinax.stations[0].address == 0);
     CHECK(c.tn5250.host == "pub400.com");
     CHECK(c.tn5250.port == 23);
     CHECK_FALSE(c.tn5250.tls);
 
-    p.tls_mode = ProfileTlsMode::AcceptAll;
     p.session(0).port = 992;
     p.session(0).tls = true;
     p.session(1) = {"pub400.com", 992, "SECOND", "", true, {}};
+    for (size_t i : {0, 1}) p.session(i).tls_mode = ProfileTlsMode::AcceptAll;
     REQUIRE(profile_connect_config(p, base, TlsVersion::Tls1_0, c, err));
     CHECK(c.tn5250.tls);
     CHECK(c.tn5250.tls_verify == TlsVerify::None);
@@ -519,21 +623,23 @@ TEST_CASE("profile: the connect configuration and trusting a certificate") {
     CHECK(c.twinax.stations[1].device_name == "SECOND");
     CHECK(c.twinax.stations[1].host.empty());   // same system as session 1
 
-    // Trust permanently: same host -> the profile's fingerprint mode.
-    p.tls_mode = ProfileTlsMode::System;
+    // Trust permanently: every session on that host and port.
+    for (size_t i : {0, 1}) p.session(i).tls_mode = ProfileTlsMode::System;
     profile_trust_certificate(p, 1, digest(3));
-    CHECK(p.tls_mode == ProfileTlsMode::Fingerprint);
-    CHECK(p.tls_cert_sha256 == format_sha256_fingerprint(digest(3)));
+    for (size_t i : {0, 1}) {
+        CHECK(p.session(i).tls_mode == ProfileTlsMode::Fingerprint);
+        CHECK(p.session(i).cert_sha256 == format_sha256_fingerprint(digest(3)));
+    }
     REQUIRE(profile_connect_config(p, base, TlsVersion::Tls1_2, c, err));
-    CHECK(c.tn5250.tls_cert_sha256 == p.tls_cert_sha256);
+    CHECK(c.tn5250.tls_cert_sha256 == p.session(0).cert_sha256);
     CHECK(c.tn5250.tls_verify == TlsVerify::System);
 
     // Session 2 on another system: its own fingerprint, and its own host.
     p.session(1).host = "other.example";
     p.session(1).port = 9992;
-    p.tls_min_version = "1.3";
+    p.session(0).tls_min_version = "1.3";
     profile_trust_certificate(p, 1, digest(7));
-    CHECK(p.tls_cert_sha256 == format_sha256_fingerprint(digest(3)));
+    CHECK(p.session(0).cert_sha256 == format_sha256_fingerprint(digest(3)));
     CHECK(p.session(1).cert_sha256 == format_sha256_fingerprint(digest(7)));
     REQUIRE(profile_connect_config(p, base, TlsVersion::Tls1_2, c, err));
     CHECK(c.tn5250.tls_min_version == TlsVersion::Tls1_3);
@@ -542,24 +648,25 @@ TEST_CASE("profile: the connect configuration and trusting a certificate") {
     CHECK(c.twinax.stations[1].tls_cert_sha256 == p.session(1).cert_sha256);
 
     CHECK(c.twinax.stations[1].tls == 1);
+    CHECK(c.twinax.stations[1].tls_min_version == "1.2");   // its own: the default
 
-    // Mixed: session 1 plain, session 2 with TLS and the profile's pin.
+    // Mixed: session 1 plain, session 2 with TLS and a pin.
     Profile mixed;
-    mixed.tls_mode = ProfileTlsMode::Fingerprint;
-    mixed.tls_cert_sha256 = format_sha256_fingerprint(digest(4));
+    const std::string pin = format_sha256_fingerprint(digest(4));
     mixed.session(0) = {"pub400.com", 23, "", "", false, {}};
-    mixed.session(1) = {"pub400.com", 992, "", "", true, {}};
+    mixed.session(1) = {"pub400.com", 992, "", pin, true, {}};
+    mixed.session(1).tls_mode = ProfileTlsMode::Fingerprint;
     REQUIRE(profile_connect_config(mixed, base, TlsVersion::Tls1_2, c, err));
     CHECK_FALSE(c.tn5250.tls);
     CHECK(c.tn5250.tls_cert_sha256.empty());
     REQUIRE(c.twinax.stations.size() == 2);
     CHECK(c.twinax.stations[1].tls == 1);
     CHECK(c.twinax.stations[1].port == 992);
-    CHECK(c.twinax.stations[1].tls_cert_sha256 == mixed.tls_cert_sha256);
+    CHECK(c.twinax.stations[1].tls_cert_sha256 == pin);
     TelnetConfig s2 = c.tn5250;
     apply_station_tls(s2, c.twinax.stations[1]);
     CHECK(s2.tls);
-    CHECK(s2.tls_cert_sha256 == mixed.tls_cert_sha256);
+    CHECK(s2.tls_cert_sha256 == pin);
     // And the other way round: session 2 plain.
     mixed.session(0).tls = true;
     mixed.session(0).port = 992;

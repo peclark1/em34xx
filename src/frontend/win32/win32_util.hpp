@@ -9,6 +9,8 @@
 #endif
 #include <windows.h>
 
+#include "frontend/win32/win32_dark.hpp"
+
 #include <cstdint>
 #include <exception>
 #include <string>
@@ -73,10 +75,17 @@ R guarded(HWND owner, R fallback, F&& body) noexcept {
     return fallback;
 }
 // A DLGPROC that runs `Body` through guarded(): DialogBoxParamW(...,
-// guarded_dialog<some_proc>, ...).
+// guarded_dialog<some_proc>, ...). The dialog follows Windows' app mode,
+// light or dark (win32_dark.hpp).
 template <DLGPROC Body>
 INT_PTR CALLBACK guarded_dialog(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
-    return guarded(dlg, INT_PTR(FALSE), [&] { return Body(dlg, msg, wp, lp); });
+    return guarded(dlg, INT_PTR(FALSE), [&] {
+        INT_PTR result = FALSE;
+        if (dark_dialog_before(dlg, msg, wp, lp, result)) return result;
+        result = Body(dlg, msg, wp, lp);
+        dark_dialog_after(dlg, msg, wp, lp);
+        return result;
+    });
 }
 // Whether `file` is directly in `folder` (both UTF-8): the file's folder
 // and `folder` are the same directory on disk, whatever the spelling (case,

@@ -531,6 +531,16 @@ TEST_CASE("clipboard selection preserves a rectangle and row spacing") {
     CHECK(h.w == 20);
     CHECK(h.h == 20);
     CHECK_FALSE(selection.begin(s, a, 11, 41)); // status row
+    // The margin, up to a cell outside the text, snaps to the nearest cell.
+    REQUIRE(selection.begin(s, a, 5, 15));
+    selection.finish();
+    CHECK(selection.rect().left == 0);
+    CHECK(selection.rect().top == 0);
+    REQUIRE(selection.begin(s, a, 55, 25));
+    CHECK(selection.rect().left == 3);
+    CHECK_FALSE(selection.begin(s, a, -1, 25));   // more than a cell left
+    CHECK_FALSE(selection.begin(s, a, 20, 9));    // more than a cell above
+    CHECK_FALSE(selection.begin(s, a, 61, 25));   // more than a cell right
     REQUIRE(selection.select_all(s));
     CHECK(screen_copy_text(s, &selection) == screen_copy_text(s));
     s.cols = 3;

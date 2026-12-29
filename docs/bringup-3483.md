@@ -481,7 +481,11 @@ zeros to `62000-620FF` (unmapped).
      firmware setting. Changing the firmware's size requires a new session
      after terminal identification. The protocol is covered by synthetic
      identification, negotiation, Query Reply and Erase/Write Alternate
-     tests; a live OS/390 console and other GUI platforms need verification.
+     tests. Observed on Linux Qt with Hercules and OS/390 V2R10 (2026-12-16):
+     after a warm IPL with model 4 connected, the MCS input cursor moved from
+     row 22 to row 41. Reconnect restored the larger console by issuing the
+     Hercules external interrupt (`ext`) before sending terminal input.
+     Other GUI platforms and live hosts with models 3 and 5 remain untested.
    - **TN3270E.** The TN3270 client accepts TN3270E (RFC 2355) when the host
      offers it. It asks for the configured device name as its LU (`CONNECT`,
      the same setting as a TN5250 session's DEVNAME), and asks again

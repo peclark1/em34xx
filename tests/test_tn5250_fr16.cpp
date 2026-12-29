@@ -106,6 +106,17 @@ TEST_CASE("FR 16.2.3.5: the Hex key enters a character from two hex digits") {
     CHECK(at(h, 3) == 0xC2);
 }
 
+TEST_CASE("Test Request in hexadecimal entry is sent, and the entry goes on [design]") {
+    Host h;
+    h.write(two_fields(0x4020));
+    h.e.key_function(Key::Hex);
+    CHECK(h.e.key_function(Key::TestRequest) == KeyResult::Accepted);
+    CHECK(h.take().flags == kFlagTrq);
+    h.e.key_data(0xF8);
+    h.e.key_data(0xF1);
+    CHECK(at(h, 1) == 0x81);
+}
+
 TEST_CASE("UG 0023: hex digits, X'FF', other keys and field types that are not valid") {
     Host h;
     h.write(cat({two_fields(), {0x04, 0x52, 0x00, 0x00}}));

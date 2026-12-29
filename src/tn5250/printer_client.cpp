@@ -49,7 +49,7 @@ telnet::TelnetSettings printer_telnet_settings(const TelnetConfig& cfg) {
         if (it != env.end()) env.erase(it);
         if (!v.empty()) s.environment.push_back(telnet::EnvVariable{name, std::vector<uint8_t>(v.begin(), v.end()), true});
     };
-    add("DEVNAME", cfg.device_name);
+    add("DEVNAME", object_name(cfg.device_name));
     add("IBMMSGQNAME", "QSYSOPR");
     add("IBMMSGQLIB", "*LIBL");
     add("IBMTRANSFORM", "0");
@@ -61,6 +61,12 @@ telnet::TelnetSettings printer_telnet_settings(const TelnetConfig& cfg) {
     add("IBMFORMFEED", "A");
     for (const auto& e : env)
         s.environment.push_back(telnet::EnvVariable{e.first, std::vector<uint8_t>(e.second.begin(), e.second.end()), true});
+    // An object name given in cfg.env goes in upper case too (RFC 2877 section 4).
+    for (auto& v : s.environment)
+        if (v.name == "IBMMSGQNAME" || v.name == "IBMMSGQLIB") {
+            const std::string up = object_name(std::string(v.value.begin(), v.value.end()));
+            v.value.assign(up.begin(), up.end());
+        }
     return s;
 }
 
@@ -98,6 +104,14 @@ PrinterClient::PrinterClient(TelnetConfig cfg, TransportFactory factory)
 }
 
 PrinterClient::~PrinterClient() { stop(); }
+
+bool PrinterClient::start(std::string& error) {
+    const TelnetConfig& cfg = conn_.config();
+    error = cfg.validate();
+    if (error.empty()) error = environment_error(printer_telnet_settings(cfg));
+    if (!error.empty()) return false;
+    return conn_.start(error);
+}
 
 std::string PrinterClient::device() const {
     std::lock_guard<std::mutex> g(mu_);

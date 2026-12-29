@@ -9,6 +9,12 @@
 
 namespace em34xx {
 
+namespace {
+// Longest wait of hold_late_command(), in the terminal's time; the firmware
+// was through within 12 ms of an Activate Write in every trace.
+constexpr uint64_t kHoldLimitMs = 20;
+} // namespace
+
 // ---------------------------------------------------------------------------
 // Engine
 
@@ -35,7 +41,7 @@ uint8_t TwinaxEngine::pending(unsigned ch) const { return pending_ ? uint8_t(pen
 
 void TwinaxEngine::write_control(unsigned ch, uint8_t v) {
     Channel& c = ch_.at(ch);
-    if (v & 0x80) c.busy = false;
+    if (v & 0x80) c.busy = c.write_open = false;
     if (v & 0x10) {
         c.new_byte2 = true;
     }
@@ -65,7 +71,12 @@ void TwinaxEngine::reset() {
 TwinaxMessage TwinaxEngine::poll_response(unsigned ch, uint8_t cmd) {
     Channel& c = ch_[ch];
     if (cmd & 0x40) c.lpe = false;   // poll modifier: reset line parity error
-    if (c.new_byte2) {
+    // A new response level goes out on a poll with ACK (bit 5) only. Without
+    // it the former response is sent again: the old level and the old byte 2
+    // [doc PAI 2.4.3.1.6]. A 5362 looks at the level on its polls with ACK:
+    // two flips between those looked to it like none, and it dropped the
+    // station [observed]. Loop-back flips on any poll, as the self-test's.
+    if (c.new_byte2 && (wrap_ || (cmd & 0x20))) {
         c.level = !c.level;
         c.new_byte2 = false;
         c.held = true;
@@ -107,9 +118,16 @@ TwinaxMessage TwinaxEngine::poll_response(unsigned ch, uint8_t cmd) {
         c.acked_byte = c.carried_byte;
     }
     c.carried = false;
-    if (c.acked && byte2 != c.acked_byte) c.acked = false;   // changed without a post
-    const bool show = wrap_ || !c.acked;
-    const uint8_t status = uint8_t((busy ? 0x80 : 0) | (c.lpe ? 0x40 : 0) | (c.toggle ? 0x20 : 0) |
+    const bool former = c.new_byte2 && !printer;   // still waiting for a poll with ACK
+    if (!former && c.acked && byte2 != c.acked_byte) c.acked = false;   // changed without a post
+    const uint8_t sent2 = former ? (c.acked ? uint8_t(0) : c.last_byte2) : wrap_ || !c.acked ? byte2 : uint8_t(0);
+    c.last_byte2 = sent2;
+    // Bit 5 alternates in loop-back, where the firmware's self-test needs it
+    // to. On the line it stays clear: a 2661 takes a changed status as news,
+    // and with the bit flipping it found the station over and over and never
+    // sent the code patch (docs/twinax-link.md) [hypothesis].
+    const bool toggle = wrap_ && c.toggle;
+    const uint8_t status = uint8_t((busy ? 0x80 : 0) | (c.lpe ? 0x40 : 0) | (toggle ? 0x20 : 0) |
                                    (reg_[6] & 0x1E) | (c.level ? 0x01 : 0));
     c.toggle = !c.toggle;
     ++c.polls;
@@ -121,15 +139,17 @@ TwinaxMessage TwinaxEngine::poll_response(unsigned ch, uint8_t cmd) {
     const uint8_t two_frames = ch_.size() > 2 ? 0x4C : 0x0C;
     if (reg_[5] & two_frames) {
         resp.push_back(TwinaxFrame{status, c.address});
-        resp.push_back(TwinaxFrame{show ? byte2 : uint8_t(0), 7});
+        resp.push_back(TwinaxFrame{sent2, 7});
         if (c.held && !wrap_ && !printer) {
             c.carried = true;
-            c.carried_byte = byte2;
+            c.carried_byte = sent2;
         }
     } else {
         resp.push_back(TwinaxFrame{status, 7});
     }
-    raise(ch, kEvent);
+    // The event tells the firmware that byte 2 was taken, and it loads the
+    // next one: not while the byte it posted still waits.
+    if (!former) raise(ch, kEvent);
     return resp;
 }
 
@@ -181,9 +201,11 @@ TwinaxMessage TwinaxEngine::run_program(unsigned ch, const TwinaxMessage& msg, u
                 if (queue_mode) {
                     raise(ch, kQueued | kEndOfMessage);
                     ++c.queued;
+                    c.write_open = false;
                 } else {
                     raise(ch, kEndOfMessage);
                     ++c.activates;
+                    c.write_open = true;
                 }
             }
             if (op & 0x01) {   // RAM -> line
@@ -249,6 +271,36 @@ void TwinaxEngine::inject(const TwinaxMessage& msg, bool bad_parity) {
               bad_parity ? " (bad parity)" : "", resp.empty() ? "no response" : format_twinax_message(resp).c_str());
 }
 
+// TEMPORARY, for hosts without cable timing (TwinaxHost::untimed) only.
+//
+// After an Activate Write the controller may send its next queue load at
+// once, without waiting for not-busy [doc PAI 2.7]. A 5362 does so some
+// 170 us after the data, while the firmware has "activate done" (04) still
+// to serve, and the load is then executed after it [observed, 3487]. Later,
+// between serving 04 and dropping busy, the firmware resets its command
+// queue and acknowledges "command queued" with it, so a load that comes then
+// is lost [observed]. A controller on a byte stream gets there when its
+// process is held up while the terminal's clock runs on. The remote host
+// waits for the load (docs/twinax-link.md); this catches one still later.
+//
+// Such a load waits until the firmware is through: busy dropped, and the
+// queue program, whose first byte it replaces by "end" (84) meanwhile, put
+// back. What the real adapter does with a command in that window is not
+// known; the firmware's reset loop tests busy again after dropping it, as if
+// a message coming in could hold it up [hypothesis].
+bool TwinaxEngine::hold_late_command() const {
+    if (!untimed_ || !running_ || wrap_ || in_flight_.empty()) return false;
+    if (now_ >= line_until_ + clock_hz_ / 1000 * kHoldLimitMs) return false;
+    for (unsigned ch = 0; ch < ch_.size(); ++ch) {
+        const Channel& c = ch_[ch];
+        if (!c.enabled || c.address != in_flight_.front().address) continue;
+        if ((ram(layout_.class_table + (in_flight_.front().data & 0x1F)) >> 6) == 2) return false;   // a poll
+        const uint32_t queue_program = ch == 2 ? layout_.third_programs : layout_.programs + layout_.program_stride * ch;
+        return (c.write_open && !(pending(ch) & kActivateDone)) || ram(queue_program) == 0x84;
+    }
+    return false;
+}
+
 void TwinaxEngine::tick(uint64_t cycles) {
     now_ += cycles;
     switch (line_) {
@@ -272,12 +324,13 @@ void TwinaxEngine::tick(uint64_t cycles) {
         }
         ++host_messages_;
         in_flight_ = std::move(m);
+        untimed_ = h->untimed();
         line_ = LineState::Receiving;
         line_until_ = now_ + message_cycles(in_flight_.size());
         return;
     }
     case LineState::Receiving: {
-        if (now_ < line_until_) return;
+        if (now_ < line_until_ || hold_late_command()) return;
         response_ = (running_ && !wrap_) ? receive(in_flight_, false) : TwinaxMessage{};
         LOG_DEBUG("twinax", "line: %s -> %s", format_twinax_message(in_flight_).c_str(),
                   response_.empty() ? "no response" : format_twinax_message(response_).c_str());

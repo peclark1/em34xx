@@ -34,6 +34,7 @@ struct PasteFeedback {
     // Safe form-field geometry. Distinct from visible block-paste span.
     int form_start = -1, form_end = -1, form_next = -1, form_newline = -1;
     int form_tail = 0;
+    bool block_only = false; // this controller confirms block paste only
 };
 
 } // namespace em34xx

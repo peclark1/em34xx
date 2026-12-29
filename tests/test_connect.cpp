@@ -20,7 +20,7 @@ TEST_CASE("connect: host, port and TLS default port") {
     CHECK(c.tn5250.host == "pub400.com");
     CHECK(c.tn5250.port == 23);
     CHECK_FALSE(c.tn5250.tls);
-    CHECK(c.twinax.host == TwinaxHostKind::Tn5250);
+    CHECK(c.attachment == "tn5250");
     REQUIRE(c.twinax.effective_stations().size() == 1);
     CHECK(c.twinax.effective_stations()[0].address == 0);
 

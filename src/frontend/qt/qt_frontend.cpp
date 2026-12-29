@@ -31,6 +31,7 @@
 #include <QPlainTextEdit>
 #include <QVBoxLayout>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -259,6 +260,7 @@ public:
         : QWidget(parent), emu_(emu), crt_params_(crt) {
         setFocusPolicy(Qt::StrongFocus);
         setAttribute(Qt::WA_OpaquePaintEvent);
+        setMouseTracking(true);   // movement without a button held, for the terminal's mouse
         setMinimumSize(320, 240);
         raster_timer_.setSingleShot(true);
         QObject::connect(&raster_timer_, &QTimer::timeout, this, [this] { fetch(); });
@@ -336,6 +338,15 @@ public:
         return true;
     }
 
+    // The picture as drawn (status row and cursor included, no selection).
+    bool copy_image() {
+        if (image_.empty() || out_w_ <= 0 || out_h_ <= 0) return false;
+        const QImage img(reinterpret_cast<const uchar*>(image_.data()), out_w_, out_h_, qsizetype(out_w_) * 4,
+                         QImage::Format_RGB32);
+        QApplication::clipboard()->setImage(img.copy());
+        return true;
+    }
+
     bool select_all_text() {
         const auto snapshot = emu_.with_machine([](Machine& m) { return m.screen_text(); });
         const bool ok = selection_.select_all(snapshot);
@@ -376,15 +387,43 @@ protected:
             key(static_cast<QKeyEvent*>(e));
             e->accept();
             return true;
+        case QEvent::ContextMenu:
+            // The right button is the terminal's mouse button: Shift+right
+            // click opens the menu.
+            if (terminal_mouse() && !(static_cast<QContextMenuEvent*>(e)->modifiers() & Qt::ShiftModifier)) {
+                e->accept();
+                return true;
+            }
+            return QWidget::event(e);
         default:
             return QWidget::event(e);
         }
     }
     void focusOutEvent(QFocusEvent* e) override {
         release_keys();
+        // A press whose release goes elsewhere (Alt+Tab, a dialog) must not
+        // leave the terminal's buttons down or a drag following the pointer.
+        selection_.finish();
+        if (mouse_buttons_) {
+            mouse_buttons_ = 0;
+            emu_.with_machine([](Machine& m) {
+                if (PointerSink* ps = m.pointer()) ps->pointer_event(0, 0, 0);
+            });
+        }
         QWidget::focusOutEvent(e);
     }
+    // The mouse selects text, unless the profile plugs a mouse into the
+    // terminal (Profile::pointing_device, docs/frontend-qt.md, "Mouse").
+    // Then the host's mouse is that mouse and Shift+drag selects text: the
+    // terminal's pointer follows the host's while the host's is over the
+    // picture (PointerSink::pointer_at; the mouse still sends relative
+    // movement), and stays where it is otherwise. A press outside the
+    // picture is not passed on; a release always is.
     void mousePressEvent(QMouseEvent* e) override {
+        if (terminal_mouse() && !(e->modifiers() & Qt::ShiftModifier)) {
+            mouse_button(e, true);
+            return;
+        }
         if (e->button() != Qt::LeftButton) return;
         setFocus();
         release_keys();
@@ -393,15 +432,42 @@ protected:
         update();
     }
     void mouseMoveEvent(QMouseEvent* e) override {
-        if (!selection_.dragging()) return;
-        selection_.drag(selection_area(), e->position().x(), e->position().y());
-        update();
+        if (selection_.dragging()) {
+            selection_.drag(selection_area(), e->position().x(), e->position().y());
+            update();
+            return;
+        }
+        double fx = 0.0, fy = 0.0;
+        if (!raster_point(e->position(), fx, fy)) {
+            if (over_picture_) pointer_left();   // onto the border: as leaving
+            return;
+        }
+        over_picture_ = true;
+        const unsigned buttons = mouse_buttons_;
+        emu_.with_machine([&](Machine& m) {
+            if (PointerSink* p = m.pointer()) p->pointer_at(fx, fy, buttons);
+        });
     }
     void mouseReleaseEvent(QMouseEvent* e) override {
-        if (e->button() != Qt::LeftButton || !selection_.dragging()) return;
-        selection_.drag(selection_area(), e->position().x(), e->position().y());
-        selection_.finish();
-        update();
+        if (e->button() == Qt::LeftButton && selection_.dragging()) {
+            selection_.drag(selection_area(), e->position().x(), e->position().y());
+            selection_.finish();
+            update();
+            return;
+        }
+        mouse_button(e, false);
+    }
+    // A double click arrives as press, release, double-click, release: the
+    // terminal times its own double click, so the second press is a press.
+    void mouseDoubleClickEvent(QMouseEvent* e) override {
+        if (terminal_mouse() && !(e->modifiers() & Qt::ShiftModifier)) mouse_button(e, true);
+        else QWidget::mouseDoubleClickEvent(e);
+    }
+    // The terminal's pointer is parked and homed again when the host's
+    // comes back.
+    void leaveEvent(QEvent* e) override {
+        pointer_left();
+        QWidget::leaveEvent(e);
     }
     void paintEvent(QPaintEvent*) override {
         render_tube();   // no-op unless the pixel size changed (resize, new scale factor)
@@ -421,6 +487,52 @@ protected:
     }
 
 private:
+    void pointer_left() {
+        over_picture_ = false;
+        emu_.with_machine([&](Machine& m) {
+            if (PointerSink* p = m.pointer()) p->pointer_left();
+        });
+    }
+    void mouse_button(QMouseEvent* e, bool down) {
+        const unsigned bit = e->button() == Qt::LeftButton     ? 1u
+                             : e->button() == Qt::RightButton  ? 2u
+                             : e->button() == Qt::MiddleButton ? 4u
+                                                               : 0u;
+        e->accept();
+        if (!bit) return;
+        double fx = 0.0, fy = 0.0;
+        const bool inside = raster_point(e->position(), fx, fy);
+        if (down && !inside) return;
+        if (!down && !(mouse_buttons_ & bit)) return;
+        if (down) mouse_buttons_ |= bit;
+        else mouse_buttons_ &= ~bit;
+        const unsigned buttons = mouse_buttons_;
+        emu_.with_machine([&](Machine& m) {
+            PointerSink* p = m.pointer();
+            if (!p) return;
+            if (inside) p->pointer_at(fx, fy, buttons);
+            else p->pointer_event(0, 0, buttons);
+        });
+    }
+    // A point of the widget (logical pixels) as fractions of the display
+    // raster: the picture is drawn letterboxed at out_w_ x out_h_ device
+    // pixels, the raster inside the tube's border (Framebuffer::border_x/y).
+    // False outside the raster.
+    bool raster_point(const QPointF& pos, double& fx, double& fy) const {
+        if (out_w_ <= 0 || out_h_ <= 0 || fb_.width <= 0 || fb_.height <= 0) return false;
+        const qreal dpr = devicePixelRatioF();
+        const double ox = (pos.x() * dpr - double((px_w_ - out_w_) / 2)) / out_w_;
+        const double oy = (pos.y() * dpr - double((px_h_ - out_h_) / 2)) / out_h_;
+        const double bx = fb_.border_x, by = fb_.border_y;
+        fx = (ox - bx) / (1.0 - 2.0 * bx);
+        fy = (oy - by) / (1.0 - 2.0 * by);
+        return fx >= 0.0 && fx < 1.0 && fy >= 0.0 && fy < 1.0;
+    }
+    // Whether a mouse is plugged into the terminal: then the host's mouse
+    // goes to it, and only Shift+drag selects text.
+    bool terminal_mouse() {
+        return emu_.with_machine([](Machine& m) { return m.pointer() != nullptr; });
+    }
     ScreenArea selection_area() const {
         const qreal dpr = devicePixelRatioF();
         return text_area(fb_, {double((px_w_ - out_w_) / 2) / dpr, double((px_h_ - out_h_) / 2) / dpr,
@@ -519,6 +631,8 @@ private:
     steady::time_point last_raster_time_{};
     uint64_t seen_generation_ = 0;
     std::set<uint32_t> pressed_;   // HID usages down, as sent to the machine
+    unsigned mouse_buttons_ = 0;   // 1 left, 2 right, 4 middle, as sent
+    bool over_picture_ = false;    // the host's pointer, as last seen
 };
 
 // Text from a profile file, for a message box: no control characters (a
@@ -540,12 +654,10 @@ std::string foreign_profile_question(const std::string& path, const Profile& p) 
         const ProfileSession& ps = p.sessions[i];
         if (!ps.used()) continue;
         text += format("Session %u: %s:%u - ", unsigned(i + 1), printable(ps.host).c_str(), unsigned(ps.port));
-        const std::string pin = !ps.cert_sha256.empty()                      ? ps.cert_sha256
-                                : p.tls_mode == ProfileTlsMode::Fingerprint ? p.tls_cert_sha256
-                                                                            : std::string();
         if (!ps.tls) text += "TLS off (plain telnet, not encrypted)";
-        else if (p.tls_mode == ProfileTlsMode::AcceptAll) text += "TLS, certificate NOT VERIFIED";
-        else if (!pin.empty()) text += "TLS, only the certificate with SHA-256 " + printable(pin);
+        else if (ps.tls_mode == ProfileTlsMode::AcceptAll) text += "TLS, certificate NOT VERIFIED";
+        else if (ps.tls_mode == ProfileTlsMode::Fingerprint)
+            text += "TLS, only the certificate with SHA-256 " + printable(ps.cert_sha256);
         else text += "TLS, verified";
         text += "\n";
     }
@@ -643,12 +755,14 @@ private:
     std::string profile_display_name() const;
     unsigned session_count() const;
     SessionIndicator session_indicator(unsigned session, const std::vector<TwinaxSessionStatus>& all) const;
-    std::string tls_state_text(const TwinaxSessionStatus* s) const;
+    std::string tls_state_text(unsigned i, const TwinaxSessionStatus* s) const;
 
     bool apply_terminal_settings(const Profile& p);
     const Model* profile_model(const Profile& p, const std::string& what);
     enum class ModelSwitch { Same, Switched, Failed };
     ModelSwitch switch_model(const Profile& p);
+    // The running terminal's pointing device as a profile names it ("" = none).
+    std::string pointing_device();
     void connect_profile(const Profile& p, bool power_cycle = true);
     bool connected() const { return app_.host_link().bridging(); }
     void new_connection();
@@ -853,6 +967,9 @@ void MainWindow::build_menus() {
     QAction* copy_screen = add_action(edit, QStringLiteral("Copy &Screen"), [this] {
         if (!screen_->copy_text(true)) statusBar()->showMessage(QStringLiteral("Screen text is unavailable."), 5000);
     });
+    QAction* copy_image = add_action(edit, QStringLiteral("Copy Screen as &Image"), [this] {
+        if (!screen_->copy_image()) statusBar()->showMessage(QStringLiteral("There is no screen picture to copy."), 5000);
+    });
     QAction* select_all = add_action(edit, QStringLiteral("Select &All"), [this] {
         if (!screen_->select_all_text()) statusBar()->showMessage(QStringLiteral("Screen text is unavailable."), 5000);
     }, cs(Qt::Key_A));
@@ -891,7 +1008,7 @@ void MainWindow::build_menus() {
     // after the popup has closed and the terminal has its focus back.
     screen_->setContextMenuPolicy(Qt::CustomContextMenu);
     QObject::connect(screen_, &QWidget::customContextMenuRequested, this,
-                     [this, copy, paste, paste_fields, copy_screen, select_all](const QPoint& pos) {
+                     [this, copy, paste, paste_fields, copy_screen, copy_image, select_all](const QPoint& pos) {
         screen_->release_keys();
         QMenu popup;
         auto item = [&](QAction* source) {
@@ -907,6 +1024,7 @@ void MainWindow::build_menus() {
         run->setEnabled(qcmd_run_action_->isEnabled());
         popup.addSeparator();
         QAction* s = item(copy_screen);
+        QAction* im = item(copy_image);
         QAction* all = item(select_all);
         QAction* chosen = popup.exec(screen_->mapToGlobal(pos));
         if (isActiveWindow()) screen_->setFocus();
@@ -916,6 +1034,7 @@ void MainWindow::build_menus() {
         else if (chosen == pf) paste_fields->trigger();
         else if (chosen == run) qcmd_run_action_->trigger();
         else if (chosen == s) copy_screen->trigger();
+        else if (chosen == im) copy_image->trigger();
         else if (chosen == all) select_all->trigger();
     });
 
@@ -1178,8 +1297,6 @@ void MainWindow::save_settings_file() {
     if (!save_settings(dirs().settings_file(), settings(), error)) LOG_WARN("ui", "%s", error.c_str());
 }
 
-// Press and release one of the terminal's own keys (Attn, SysRq, Reset,
-// Setup) through the keyboard model.
 // Capture the clipboard once. Confirmation shows exactly the parsed list
 // that will be dispatched, and never re-reads a changed clipboard.
 void MainWindow::show_qcmd() {
@@ -1367,6 +1484,8 @@ void MainWindow::update_qcmd() {
     qcmd_last_state_ = state;
 }
 
+// Press and release one of the terminal's own keys (Attn, SysRq, Reset,
+// Setup) through the keyboard model.
 void MainWindow::terminal_key(const char* function) {
     const bool ok = emu_.with_machine([&](Machine& m) {
         if (!m.terminal_key(function, true)) return false;
@@ -1393,12 +1512,13 @@ void MainWindow::update_title() {
     setWindowTitle(qs(t));
 }
 
-std::string MainWindow::tls_state_text(const TwinaxSessionStatus* s) const {
-    if (cur_.p.tls_mode == ProfileTlsMode::AcceptAll) return "TLS, certificate not verified";
+std::string MainWindow::tls_state_text(unsigned i, const TwinaxSessionStatus* s) const {
+    const ProfileTlsMode mode = cur_.p.session(i).tls_mode;
+    if (mode == ProfileTlsMode::AcceptAll) return "TLS, certificate not verified";
     if (!s || !s->connected) return "TLS";
     if (s->address < Profile::kMaxSessions && cur_.overridden[s->address])
         return "TLS, certificate NOT VALID (accepted for this connection)";
-    switch (cur_.p.tls_mode) {
+    switch (mode) {
     case ProfileTlsMode::System: return cur_.accepted_once ? "TLS, certificate accepted once" : "TLS, verified";
     case ProfileTlsMode::AcceptAll: break;
     case ProfileTlsMode::Fingerprint:
@@ -1421,7 +1541,7 @@ SessionIndicator MainWindow::session_indicator(unsigned i, const std::vector<Twi
     }
     const bool tls = s ? s->tls : ps.tls;
     // Encrypted but with any certificate accepted: not the plain closed lock.
-    ind.lock = !tls ? "lock-open" : cur_.p.tls_mode == ProfileTlsMode::AcceptAll ? "lock-closed-dim" : "lock-closed";
+    ind.lock = !tls ? "lock-open" : ps.tls_mode == ProfileTlsMode::AcceptAll ? "lock-closed-dim" : "lock-closed";
     std::string state;
     if (showing_trust_ && trust_station_ == i) {
         ind.orb = "orb-orange";
@@ -1443,7 +1563,7 @@ SessionIndicator MainWindow::session_indicator(unsigned i, const std::vector<Twi
         state = s->state.empty() ? "connecting" : s->state;
     }
     const std::string peer = s && !s->peer.empty() ? s->peer : format("%s:%u", ps.host.c_str(), unsigned(ps.port));
-    ind.tip = label + (s && s->printer ? " (printer)" : "") + ": " + peer + "\n" + state + "\n" + (tls ? tls_state_text(s) : "TLS off (plain telnet)");
+    ind.tip = label + (s && s->printer ? " (printer)" : "") + ": " + peer + "\n" + state + "\n" + (tls ? tls_state_text(i, s) : "TLS off (plain telnet)");
     return ind;
 }
 
@@ -1456,7 +1576,7 @@ void MainWindow::follow_tray() {
 
 void MainWindow::update_status() {
     const std::vector<TwinaxSessionStatus> sessions = app_.host_link().sessions();
-    profile_label_->setText(cur_.active ? qs("Profile: " + profile_display_name()) : QStringLiteral("no profile"));
+    profile_label_->setText(cur_.active ? qs("Profile: " + profile_display_name()) : QStringLiteral("No profile"));
     {
         const std::shared_ptr<OutputTray> tray = app_.output_tray();
         const std::string note = tray ? tray_status_text(tray->unread_count()) : std::string();
@@ -1510,12 +1630,20 @@ const Model* MainWindow::profile_model(const Profile& p, const std::string& what
     return ensure_model_roms(this, dirs(), *model, what, &model->variant_named(p.variant)) ? model : nullptr;
 }
 
+std::string MainWindow::pointing_device() {
+    const std::string d = emu_.with_machine([](Machine& m) { return m.options().pointing_device; });
+    return d == "none" ? std::string() : d;
+}
+
 MainWindow::ModelSwitch MainWindow::switch_model(const Profile& p) {
     // The same unit: the model and its variant (a profile that names none
     // means the model's first).
+    // A mouse is plugged in or out with the terminal off: that is a
+    // restart too.
     Profile want = p;
     want.normalize();
-    if (want.model == model_name_ && want.variant == app_.variant().id) return ModelSwitch::Same;
+    if (want.model == model_name_ && want.variant == app_.variant().id && want.pointing_device == pointing_device())
+        return ModelSwitch::Same;
     const Model* model = profile_model(p, "This connection");
     if (!model) return ModelSwitch::Failed;
     // The new terminal as the profile describes it, with its own
@@ -1523,6 +1651,7 @@ MainWindow::ModelSwitch MainWindow::switch_model(const Profile& p) {
     TerminalOptions options = emu_.with_machine([](Machine& m) { return m.options(); });
     options.variant = want.variant;
     options.phosphor = want.phosphor;
+    options.pointing_device = want.pointing_device.empty() ? "none" : want.pointing_device;
     // A variant with its own firmware keeps its own (Model::storage_name).
     const std::string stored_as = model->storage_name(model->variant_named(want.variant));
     options.nvram_path = dirs().nvram_file(stored_as);
@@ -1646,13 +1775,19 @@ void MainWindow::edit_connection() {
     // Another terminal type (model or variant): it needs its ROM images and
     // a restart; refused or not possible, the terminal stays and the other
     // changes apply.
-    if ((p.model != model_name_ || p.variant != app_.variant().id) &&
+    // So does a mouse plugged in or out.
+    const bool new_type = p.model != model_name_ || p.variant != app_.variant().id;
+    const bool new_pointer = p.pointing_device != pointing_device();
+    if ((new_type || new_pointer) &&
         (!profile_model(p, "This connection") ||
-         !ask_yes_no(this,
-                     "Change the terminal type to IBM " + p.variant + "? The terminal restarts and reconnects."))) {
+         !ask_yes_no(this, (new_type ? "Change the terminal type to IBM " + p.variant + "?"
+                            : p.pointing_device.empty() ? std::string("Unplug the terminal's mouse?")
+                                                        : std::string("Plug a mouse into the terminal?")) +
+                               " The terminal restarts and reconnects."))) {
         p.model = old.model;
         p.variant = old.variant;
         p.phosphor = old.phosphor;
+        p.pointing_device = old.pointing_device;
         p.normalize();
     }
     Profile same_terminal = old;
@@ -1660,6 +1795,7 @@ void MainWindow::edit_connection() {
     same_terminal.variant = p.variant;
     same_terminal.phosphor = p.phosphor;
     same_terminal.crt = p.crt;
+    same_terminal.pointing_device = p.pointing_device;
     // Printer settings only change how the output tray shows printouts.
     bool printer_changed = false;
     for (size_t i = 0; i < std::min(same_terminal.sessions.size(), p.sessions.size()); ++i) {
@@ -1673,6 +1809,7 @@ void MainWindow::edit_connection() {
         p.model = old.model;
         p.variant = old.variant;
         p.phosphor = old.phosphor;
+        p.pointing_device = old.pointing_device;
     }
     if (!apply_terminal_settings(p)) p.phosphor = app_.config().terminal.phosphor;
     const bool rebuilt = switched == ModelSwitch::Switched;
@@ -1859,15 +1996,16 @@ void MainWindow::handle_trust_requests() {
 }
 
 void MainWindow::edit_keymap() {
-    KeymapFile file = pcomm_keymap_file();
+    KeymapFile file;   // base "pcomm", no changes: the default
     std::string text, error;
     std::error_code ec;
     if (std::filesystem::exists(dirs().keymap_file(), ec)) {
         if (!read_text_file(dirs().keymap_file(), text, error) ||
             !parse_keymap_file(text, dirs().keymap_file(), file, error)) {
             error_box(this, error + "\n\nThe keymap editor starts from the default (PCOMM) keymap.");
-            file = pcomm_keymap_file();
+            file = KeymapFile();
         }
+        simplify_keymap_file(file);   // a full copy, as saved before layouts
     }
     if (!keymap_dialog(this, file)) return;
     if (!write_text_file(dirs().keymap_file(),
@@ -1889,6 +2027,7 @@ void MainWindow::edit_settings() {
     s.zoom = settings().zoom;
     settings() = s;
     screen_->set_tube(settings().burn_in == BurnSpeed::Off ? nullptr : &tube_);
+    app_.set_sound(settings().sound);
     std::string error;
     if (!save_settings(dirs().settings_file(), settings(), error)) error_box(this, error);
 }
@@ -2002,6 +2141,12 @@ void MainWindow::changeEvent(QEvent* e) {
     if (e->type() == QEvent::ActivationChange) {
         if (!isActiveWindow()) { interrupt_qcmd_ui(); screen_->release_keys(); }
         else if (!QApplication::activeModalWidget()) screen_->setFocus();
+    }
+    // The toolbar's glyphs pick their drawing as they paint; the status bar's
+    // are pixmaps, so draw them again for a light or dark palette.
+    if (e->type() == QEvent::PaletteChange && session_icons_[0]) {
+        first_status_ = true;
+        update_status();
     }
     QMainWindow::changeEvent(e);
 }
@@ -2318,6 +2463,7 @@ bool qt_prepare(int argc, char** argv, QtLaunch& launch) {
                    "--log-file",
                    launch.dirs->root() + "/em34xx-qt.log"};
     if (!start.crt) launch.args.push_back("--no-crt");
+    if (!launch.settings.sound) launch.args.push_back("--no-sound");
     if (start.model == model->info().name && !start.phosphor.empty() && variant.phosphor(start.phosphor)) {
         launch.args.push_back("--phosphor");
         launch.args.push_back(start.phosphor);

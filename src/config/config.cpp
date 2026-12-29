@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "config/config.hpp"
 
+#include "app/attachments.hpp"
 #include "input/keyboard_ids.hpp"
 #include "util/fingerprint.hpp"
 #include "util/strings.hpp"
@@ -18,6 +19,30 @@ bool parse_port(const std::string& text, uint16_t& out) {
     uint64_t v;
     if (!parse_uint(text, v) || v == 0 || v > 65535) return false;
     out = uint16_t(v);
+    return true;
+}
+
+// "HOST:PORT" or "[IPV6]:PORT": where a cable-level controller listens.
+bool parse_twinax_remote(const std::string& text, TwinaxConfig& twinax) {
+    const size_t colon = text.rfind(':');
+    uint16_t port = 0;
+    if (colon == std::string::npos || colon == 0 || !parse_port(text.substr(colon + 1), port)) return false;
+    std::string host = text.substr(0, colon);
+    if (host.front() == '[') {
+        if (host.size() < 3 || host.back() != ']') return false;
+        host = host.substr(1, host.size() - 2);
+    } else if (host.find(':') != std::string::npos) {
+        return false;   // an IPv6 address needs its brackets
+    }
+    twinax.remote_host = host;
+    twinax.remote_port = port;
+    return true;
+}
+
+bool parse_attachment(const std::string& text, std::string& out) {
+    const Attachment* a = find_attachment(text);
+    if (!a) return false;
+    out = a->id;
     return true;
 }
 
@@ -84,6 +109,7 @@ bool load_config_file(const std::string& path, AppConfig& cfg, std::string& erro
             for (auto&& kv : *o)
                 if (auto v = kv.second.value<bool>()) cfg.terminal.switches[std::string(kv.first.str())] = *v;
     }
+    if (auto* t = root["sound"].as_table()) get(*t, "enabled", cfg.sound);
     if (auto* t = root["display"].as_table()) {
         get(*t, "crt", cfg.crt);
         if (auto v = (*t)["crt_beam"].value<double>()) cfg.crt_beam = *v;
@@ -123,9 +149,18 @@ bool load_config_file(const std::string& path, AppConfig& cfg, std::string& erro
         get(*t, "levels", cfg.log_spec);
         get(*t, "file", cfg.log_file);
     }
+    // `attachment`, or `host` in [twinax] as before there were attachments.
+    if (get(root, "attachment", s) && !parse_attachment(s, cfg.attachment)) {
+        error = path + ": attachment must be one of " + attachment_ids();
+        return false;
+    }
     if (auto* t = root["twinax"].as_table()) {
-        if (get(*t, "host", s) && !parse_twinax_host_kind(s, cfg.twinax.host)) {
-            error = path + ": twinax.host must be none, script, tn5250 or wsc";
+        if (get(*t, "host", s) && !parse_attachment(s, cfg.attachment)) {
+            error = path + ": twinax.host must be one of " + attachment_ids();
+            return false;
+        }
+        if (get(*t, "remote", s) && !parse_twinax_remote(s, cfg.twinax)) {
+            error = path + ": twinax.remote must be HOST:PORT or [IPV6]:PORT";
             return false;
         }
         if (get(*t, "station_address", i)) cfg.twinax.station_address = unsigned(i);
@@ -154,6 +189,7 @@ bool load_config_file(const std::string& path, AppConfig& cfg, std::string& erro
                     sc.port = uint16_t(i);
                 }
                 get(*st, "tls_cert_sha256", sc.tls_cert_sha256);
+                get(*st, "tls_verify", sc.tls_verify);
                 if (auto v = (*st)["tls"].value<bool>()) sc.tls = *v ? 1 : 0;
                 cfg.twinax.stations.push_back(sc);
             }
@@ -216,6 +252,8 @@ Unit options:
                             variant; color = its colour variant
       --green, --amber, --paperwhite, --color   shorthands for --display
       --no-crt              sharp pixels instead of CRT scan-line rendering
+      --no-sound            the terminal's alarm and clicker make no sound (by
+                            default a GUI plays them on the host's audio output)
       --keyboard TYPE       122 (terminal, default) or enhanced
       --keyboard-layout L   keyboard country/layout, selects the terminal's
                             language (default us; see docs/keyboard.md)
@@ -224,10 +262,11 @@ Unit options:
       --keymap MAP          host keymap: pcomm (default; IBM Personal
                             Communications 5250 layout), mac (pcomm with
                             Return as Enter and keypad Enter as Field
-                            Exit), tn5250 (Return as Enter, functions on
-                            Ctrl and Alt chords: no Right Ctrl or keypad
-                            needed), positional, or a TOML file (see
-                            keymaps/ and docs/keyboard.md)
+                            Exit), unicomp (pcomm plus the keys of the
+                            Unicomp PC/5250 keyboard), tn5250 (Return as
+                            Enter, functions on Ctrl and Alt chords: no
+                            Right Ctrl or keypad needed), positional, or a
+                            TOML file (see keymaps/ and docs/keyboard.md)
       --straps HEX          override the configuration strap byte (display
                             type and boot mode; see docs/bringup-3477.md and
                             docs/bringup-3486.md)
@@ -245,6 +284,11 @@ Unit options:
       --printer-capture FILE
                             also append the raw bytes the terminal sends the
                             printer to FILE
+      --mouse               experimental: plug a PS/2 mouse into the
+                            pointing-device port of a 3486/3487; any other
+                            model does not start with it. The front end
+                            forwards the host's mouse; see
+                            docs/bringup-3486.md
       --no-vdo-shim         do not stand in for the unmodelled video
                             signature of the power-on display test (POST then
                             stops at VDO); see docs/bringup-3477.md
@@ -271,9 +315,17 @@ Debugging:
       --log SPEC            log levels, e.g. "info" or "bus=debug,mmio=trace"
       --log-file FILE       also write log output to FILE
 
-Host link (configuration only; the TN5250 bridge is not implemented yet):
-      --twinax-host KIND    none (default), script, tn5250, wsc (controller
-                            with a local screen, no TN5250 session)
+Host link:
+      --attachment KIND     how the line reaches a host, one of
+                            @ATTACHMENTS@
+                            (default none; docs/architecture.md,
+                            "Attachments"); --twinax-host is the old name
+      --twinax-remote HOST:PORT
+                            where the controller of a cable-level
+                            attachment listens ([IPV6]:PORT for an IPv6
+                            address), e.g. --attachment twx1
+                            --twinax-remote ctl.example:5251
+                            (docs/twinax-link.md)
       --station ADDR[:TYPE[:DEVNAME]]
                             a station address the terminal answers on, 0..6;
                             TYPE display (default) or printer; repeatable,
@@ -307,6 +359,8 @@ Other:
   -h, --help                this text
   -V, --version             version
 )";
+    const size_t at = u.find("@ATTACHMENTS@");
+    u.replace(at, std::strlen("@ATTACHMENTS@"), attachment_ids());
     return u;
 }
 
@@ -370,6 +424,7 @@ bool parse_command_line(int argc, char** argv, AppConfig& cfg, std::string& erro
             cfg.legacy_display = display_subtype_name(legacy);
         } else if (a == "--phosphor") { if (!need(cfg.terminal.phosphor)) return false; }
         else if (a == "--no-crt") cfg.crt = false;
+        else if (a == "--no-sound") cfg.sound = false;
         else if (a == "--green") cfg.legacy_display = "green";
         else if (a == "--amber") cfg.legacy_display = "amber";
         else if (a == "--paperwhite" || a == "--white") cfg.legacy_display = "paperwhite";
@@ -406,6 +461,7 @@ bool parse_command_line(int argc, char** argv, AppConfig& cfg, std::string& erro
             }
             cfg.terminal.switches[v.substr(0, eq)] = state == "on";
         }
+        else if (a == "--mouse") cfg.terminal.pointing_device = "mouse";
         else if (a == "--headless") cfg.headless = true;
         else if (a == "--scale") {
             if (!need(v)) return false;
@@ -426,9 +482,12 @@ bool parse_command_line(int argc, char** argv, AppConfig& cfg, std::string& erro
         }
         else if (a == "--log") { if (!need(cfg.log_spec)) return false; }
         else if (a == "--log-file") { if (!need(cfg.log_file)) return false; }
-        else if (a == "--twinax-host") {
+        else if (a == "--attachment" || a == "--twinax-host") {
             if (!need(v)) return false;
-            if (!parse_twinax_host_kind(v, cfg.twinax.host)) { error = "--twinax-host must be none, script, tn5250 or wsc"; return false; }
+            if (!parse_attachment(v, cfg.attachment)) { error = a + " must be one of " + attachment_ids(); return false; }
+        } else if (a == "--twinax-remote") {
+            if (!need(v)) return false;
+            if (!parse_twinax_remote(v, cfg.twinax)) { error = "--twinax-remote wants HOST:PORT or [IPV6]:PORT"; return false; }
         } else if (a == "--station-address") {
             if (!need(v)) return false;
             uint64_t n;
@@ -508,6 +567,7 @@ std::string config_to_toml(const AppConfig& cfg) {
                                 {"subtype", cfg.legacy_display},
                                 {"crt", cfg.crt},
                                 {"crt_beam", cfg.crt_beam}}},
+        {"sound", toml::table{{"enabled", cfg.sound}}},
         {"keyboard", toml::table{
             {"type", cfg.terminal.keyboard_type},
             {"layout", cfg.terminal.keyboard_layout},
@@ -518,10 +578,10 @@ std::string config_to_toml(const AppConfig& cfg) {
         {"gdb", toml::table{{"enabled", cfg.gdb}, {"port", int64_t(cfg.gdb_port)}, {"wait", cfg.gdb_wait}}},
         {"log", toml::table{{"levels", cfg.log_spec}, {"file", cfg.log_file}}},
         {"twinax", toml::table{
-            {"host", twinax_host_kind_name(cfg.twinax.host)},
             {"station_address", int64_t(cfg.twinax.station_address)},
         }},
     };
+    root.insert("attachment", cfg.attachment);
     toml::table env;
     for (const auto& kv : cfg.tn5250.env) env.insert(kv.first, kv.second);
     if (!cfg.terminal.switches.empty()) {
@@ -543,6 +603,10 @@ std::string config_to_toml(const AppConfig& cfg) {
         {"codepage", cfg.tn5250.codepage},
         {"env", env},
     });
+    if (cfg.twinax.remote_port)
+        root["twinax"].as_table()->insert(
+            "remote", format(cfg.twinax.remote_host.find(':') != std::string::npos ? "[%s]:%u" : "%s:%u",
+                             cfg.twinax.remote_host.c_str(), cfg.twinax.remote_port));
     if (!cfg.twinax.stations.empty()) {
         toml::array stations;
         for (const StationConfig& sc : cfg.twinax.stations) {
@@ -554,6 +618,7 @@ std::string config_to_toml(const AppConfig& cfg) {
             if (!sc.host.empty()) st.insert("host", sc.host);
             if (sc.port) st.insert("port", int64_t(sc.port));
             if (!sc.tls_cert_sha256.empty()) st.insert("tls_cert_sha256", sc.tls_cert_sha256);
+            if (!sc.tls_verify.empty()) st.insert("tls_verify", sc.tls_verify);
             if (sc.tls >= 0) st.insert("tls", sc.tls != 0);
             stations.push_back(std::move(st));
         }

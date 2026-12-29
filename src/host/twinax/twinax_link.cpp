@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host/twinax/twinax_link.hpp"
 
-#include "host/twinax/wsc/idle_host.hpp"
 #include "util/log.hpp"
 #include "util/strings.hpp"
 
@@ -45,42 +44,6 @@ std::string ScriptTwinaxHost::describe() const {
                   "%llu without response\n",
                   outgoing_.size(), (unsigned long long)sent_count_, received_.size(),
                   (unsigned long long)no_response_count_);
-}
-
-void Tn5250TwinaxHost::from_station(const TwinaxMessage& msg) {
-    LOG_DEBUG("tn5250", "dropping station message (bridge not linked in): %s",
-              format_twinax_message(msg).c_str());
-}
-
-std::string Tn5250TwinaxHost::describe() const {
-    return "twinax: tn5250 bridge (not linked in; configuration only)\n" + cfg_.describe();
-}
-
-std::unique_ptr<TwinaxHost> make_twinax_host(const TwinaxConfig& twinax, const TelnetConfig& tn5250,
-                                             std::string& error, const Tn5250HostFactory& tn5250_factory,
-                                             PrintJobEnd print_job_end) {
-    error = twinax.validate();
-    if (!error.empty()) return nullptr;
-    switch (twinax.host) {
-    case TwinaxHostKind::None:
-        return std::make_unique<NullTwinaxHost>();
-    case TwinaxHostKind::Script:
-        return std::make_unique<ScriptTwinaxHost>();
-    case TwinaxHostKind::Tn5250:
-        error = tn5250.validate();
-        if (!error.empty()) return nullptr;
-        if (!tn5250.configured()) {
-            error = "twinax host 'tn5250' needs a tn5250 host name";
-            return nullptr;
-        }
-        if (tn5250_factory) return tn5250_factory(twinax, tn5250, error);
-        LOG_WARN("tn5250", "the TN5250 bridge is not linked in; the line will stay idle");
-        return std::make_unique<Tn5250TwinaxHost>(tn5250);
-    case TwinaxHostKind::Wsc:
-        return wsc::make_local_controller(twinax, error, std::move(print_job_end));
-    }
-    error = "unknown twinax host kind";
-    return nullptr;
 }
 
 } // namespace em34xx

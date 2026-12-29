@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "config/connect_args.hpp"
 
+#include "app/attachments.hpp"
+#include "models/model.hpp"
 #include "util/strings.hpp"
 
 namespace em34xx {
@@ -103,7 +105,11 @@ bool parse_connect_args(const std::vector<std::string>& args, const AppConfig& b
             if (st.address == addr && st.type == StationType::Display) cfg.twinax.stations.back() = st;
         cfg.twinax.station_address = 0;
     }
-    cfg.twinax.host = TwinaxHostKind::Tn5250;
+    // The line's host sessions: TN5250 for a Twinax terminal, TN3270 for coax.
+    const Model* m = nullptr;
+    const ModelVariant* v = nullptr;
+    find_model_variant(cfg.model, m, v);
+    cfg.attachment = default_attachment(m ? m->info().line : LineKind::Twinax).id;
     out = cfg;
     return true;
 }

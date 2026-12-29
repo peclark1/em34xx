@@ -167,7 +167,7 @@ void adjust_copy(std::vector<uint8_t>& v, uint8_t fill) {
 // (FR 15-14). Claiming them needs READ SCREEN WITH EXTENDED ATTRIBUTES too.
 constexpr bool kExtendedAttributes = false;
 
-constexpr uint8_t kImageVersion = 3;
+constexpr uint8_t kImageVersion = 4;
 // Largest save image Save Screen returns: with its 04 13 LL prefix it must
 // fit a logical record, and its own length field is 16 bits.
 constexpr size_t kMaxImageSize = kMaxRecordData - 4;
@@ -440,7 +440,7 @@ void Engine::receive(const Record& rec) {
         break;
     case kOpCancelInvite:
         // RFC 1205 4.2: acknowledge, and stop being invited.
-        read_cmd_ = 0;
+        clear_read();
         send(kOpCancelInvite, 0, {});
         break;
     default: break;
@@ -640,7 +640,7 @@ void Engine::cmd_clear_unit(int r, int c) {
     saved_error_line_.clear();
     fer_wait_ = false;
     active_field_ = -1;   // "resets any keystroke processing state" (FR 15.3)
-    read_cmd_ = 0;
+    clear_read();
     pending_aid_ = 0;
     // A normal (non-blink, non-reverse, normal intensity) attribute at row
     // 1, column 2 (FR 15-4). FR also has the cursor blinking and 1,1 taken
@@ -663,7 +663,7 @@ void Engine::cmd_clear_format_table() {
     error_row_header_ = 0;
     pf_no_data_ = 0;
     lock_keyboard();
-    read_cmd_ = 0;
+    clear_read();
     pending_aid_ = 0;
     fer_wait_ = false;
     changed();
@@ -898,6 +898,10 @@ void Engine::cmd_write_to_display(const std::vector<uint8_t>& d, size_t& i) {
                 if (nfcws > kMaxFcws) throw Error{kSenseFormatOverflow};
                 if (len < 1) throw Error{kSenseFieldLength};
             }
+            // RFC 1205 5.2: a Row 1/Column 1 input field has no attribute
+            // position, so it may not be nondisplay. The RFC names no sense
+            // code; the invalid-attribute one is used [design].
+            if (input && addr < 0 && attr_nondisplay(attr)) throw Error{kSenseFieldAttr};
             // A signed numeric field is at least 2 long (FR 15-20).
             if (input && ((ffw >> 8) & 0x07) == 7 && len < 2) throw Error{kSenseFieldLength};
             if (start + len > size()) throw Error{kSenseFieldPastEnd};
@@ -1026,13 +1030,25 @@ void Engine::cmd_read(uint8_t cmd, uint8_t cc0, uint8_t cc1) {
         count_reply();
         answer_read(kOpPutGet, cmd, pending_aid_, false);
         pending_aid_ = 0;
-        read_cmd_ = 0;
+        clear_read();
+        apply_cc0(cc0);
+        apply_cc1(cc1, -1);
     } else {
+        // No AID yet: the read waits for one, and its control characters
+        // wait with it (send_aid applies them). Applied now, a CC0 that
+        // locks the keyboard (SST's Hardware Service Manager sends 20 00)
+        // would lock out the AID the read needs [observed: issue #25].
         read_cmd_ = cmd;
+        read_cc0_ = cc0;
+        read_cc1_ = cc1;
         ++input_read_epoch_;
     }
-    apply_cc0(cc0);
-    apply_cc1(cc1, -1);
+}
+
+void Engine::clear_read() {
+    read_cmd_ = 0;
+    read_cc0_ = 0;
+    read_cc1_ = 0;
 }
 
 void Engine::cmd_roll(uint8_t b1, uint8_t top, uint8_t bottom) {
@@ -1156,12 +1172,15 @@ std::vector<uint8_t> Engine::query_reply() const {
     r.insert(r.end(), 2, 0x00);                         // reserved
     // Device capabilities, 22 bytes (FR 15-134 to 15-139). Byte 0: Read MDT
     // Alternate (0x20), PA1/PA2 (0x10), PA3 (0x08), MC/TD/transparent FCW
-    // (0x02), Read Modified Immediate Alternate (0x01); no row 1/column 1
-    // support is claimed (FR does not say what "limited" means). Byte 1:
+    // (0x02), Read Modified Immediate Alternate (0x01), and row 1/column 1
+    // fields (0x40): FR calls B'01' "limited support" without saying what
+    // the limit is, RFC 1205 section 5 calls the same value "Row 1/Col 1
+    // support" and section 5.2 defines the field, which is what the engine
+    // implements [observed: OS/400 V5R2 accepts the reply]. Byte 1:
     // 27x132 (0x20) when the type has it, 24x80 (0x10) always, colour
     // (0x01). Byte 4 bit 7: WRITE ERROR CODE TO WINDOW (0x01). Nothing else:
     // no extended attributes, enhanced interface, DBCS or graphics.
-    r.push_back(0x3B);
+    r.push_back(0x7B);
     r.push_back(uint8_t(0x10 | (opt_.wide ? 0x20 : 0) | (opt_.color ? 0x01 : 0)));
     r.insert(r.end(), {0x00, 0x00, 0x01});      // bytes 2, 3, 4
     r.insert(r.end(), 17, 0x00);
@@ -1295,7 +1314,8 @@ bool Engine::build_read_reply(uint8_t cmd, uint8_t aid, bool immediate, std::vec
 //   rows cols(2) cursor(2) ic(2, FFFF none)
 //   locked insert blink error error_code(2) locked_before_error unlock_after_reset
 //   unlock_after_reset_move active_error_row(FF none) host_error_col(FF none)
-//   soh_flags resequence error_row pf_no_data(3) read_cmd pending_aid aid_cursor(2)
+//   soh_flags resequence error_row pf_no_data(3) read_cmd read_cc0 read_cc1
+//   pending_aid aid_cursor(2)
 //   active_field(2, FFFF none) fer_wait
 //   field count(2) { start(2) length(2) ffw(2) attr fcw_count fcw(2)... }
 //   RLE(ch plane) RLE(ext primary) RLE(ext colour)
@@ -1326,6 +1346,8 @@ std::vector<uint8_t> Engine::save_image() const {
     v.push_back(uint8_t(pf_no_data_ >> 8));
     v.push_back(uint8_t(pf_no_data_));
     v.push_back(read_cmd_);
+    v.push_back(read_cc0_);
+    v.push_back(read_cc1_);
     v.push_back(pending_aid_);
     put16(v, unsigned(pending_aid_cursor_));
     put16(v, active_field_ < 0 ? 0xFFFFu : unsigned(active_field_));
@@ -1387,6 +1409,8 @@ bool Engine::restore_image(const uint8_t* p, size_t n, size_t& used, bool dry_ru
     pf |= uint32_t(rd.u8()) << 8;
     pf |= rd.u8();
     const uint8_t rcmd = rd.u8();
+    const uint8_t rcc0 = rd.u8();
+    const uint8_t rcc1 = rd.u8();
     const uint8_t paid = rd.u8();
     const int pcur = int(rd.u16());
     const unsigned active = rd.u16();
@@ -1449,6 +1473,8 @@ bool Engine::restore_image(const uint8_t* p, size_t n, size_t& used, bool dry_ru
     error_row_header_ = erow;
     pf_no_data_ = pf;
     read_cmd_ = rcmd;
+    read_cc0_ = rcmd ? rcc0 : 0;
+    read_cc1_ = rcmd ? rcc1 : 0;
     pending_aid_ = paid;
     pending_aid_cursor_ = pcur;
     fields_ = std::move(fields);
@@ -1944,15 +1970,23 @@ KeyResult Engine::field_exit(Key how) {
 KeyResult Engine::send_aid(Aid aid) {
     const uint8_t a = uint8_t(aid);
     if (aid == Aid::Enter) qcmd_diagnostic("enter-before", a);
-    if (read_cmd_) {
+    const bool serviced = read_cmd_ != 0;
+    const uint8_t cc0 = read_cc0_, cc1 = read_cc1_;
+    if (serviced) {
         answer_read(kOpPutGet, read_cmd_, a, false);
-        read_cmd_ = 0;
+        clear_read();
     } else {
         pending_aid_ = a;
         pending_aid_cursor_ = cursor_;
     }
     lock_keyboard();
     fer_wait_ = false;
+    if (serviced) {
+        // The read is serviced: now its control characters act (FR 15-105,
+        // 15-106), after the AID's lock, as when a held AID answers a read.
+        apply_cc0(cc0);
+        apply_cc1(cc1, -1);
+    }
     changed();
     if (aid == Aid::Enter) qcmd_diagnostic("enter-accepted", a);
     return KeyResult::Accepted;
@@ -1973,8 +2007,9 @@ KeyResult Engine::key_aid(Aid aid) {
 KeyResult Engine::key_function(Key key) {
     // In hexadecimal entry only hex digits are valid (UG 0023). Error Reset
     // leaves the mode [design: FR does not say how to abandon an entry], and
-    // Attn is a signal key that touches no keyboard state (FR 16.2.2.1).
-    if (hex_ != 0 && key != Key::Attention) {
+    // Attn is a signal key that touches no keyboard state (FR 16.2.2.1), and
+    // Test Request is treated the same [design].
+    if (hex_ != 0 && key != Key::Attention && key != Key::TestRequest) {
         if (key != Key::Reset) return post_error(kErrHexEntry);
         hex_ = 0;
         changed();
@@ -2015,6 +2050,12 @@ KeyResult Engine::key_function(Key key) {
         }
         if (error_ != ErrorState::None || locked_) return KeyResult::Ignored;
         return aid_checks(Aid::Help);   // UG 0020 lists Help among the AID keys
+    case Key::TestRequest:
+        // RFC 1205 section 3: a header-only record with TRQ, the telnet
+        // form of the 5494's REQTEST (FR 13). Like Attention it works
+        // locked or unlocked.
+        send(kOpNoOp, kFlagTrq, {});
+        return KeyResult::Accepted;
     case Key::SysReq:
         // RFC 1205 4.3: a header-only record with SRQ; the host answers
         // with Cancel Invite / Save Screen / its menu.

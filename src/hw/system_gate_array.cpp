@@ -171,7 +171,7 @@ bool SystemGateArray::is_twinax_register(uint32_t off) const {
 }
 
 void SystemGateArray::reset() {
-    if (audio_ && tone_on()) audio_->tone(false, 0.0);
+    if (audio_ && tone_on()) audio_->tone(false, 0);
     if (audio_ && speaker_gate()) audio_->speaker(false);
     ic_.reset();
     latch_.fill(0);
@@ -253,12 +253,24 @@ void SystemGateArray::mmio_write8(uint32_t off, uint8_t v) {
         else latch_[off] = v;
         return;
     case 0x10:
-        if ((v ^ status_latch_) & 0x80) {
-            LOG_DEBUG("sound", "alarm tone %s (setting %02X)", (v & 0x80) ? "on" : "off", v & 0x7F);
-            // The pitch behind the low bits is not known yet [hyp]: 0 Hz.
-            if (audio_) audio_->tone((v & 0x80) != 0, 0.0);
+        // Bit 7 sounds the alarm; bits 6-0 are the level of the next sound,
+        // alarm or click (observed: Setup's alarm and clicker volumes write
+        // their values here; docs/sound.md).
+        if (((v ^ status_latch_) & 0x80) || ((v & 0x80) && v != status_latch_)) {
+            LOG_DEBUG("sound", "alarm tone %s (level %02X)", (v & 0x80) ? "on" : "off", v & 0x7F);
+            if (audio_) audio_->tone((v & 0x80) != 0, v & 0x7Fu);
         }
         status_latch_ = v;
+        return;
+    case 0x11:
+        // Every write with bit 2 set is one click at the level in 20010;
+        // the firmware never clears it between clicks (observed: 04 after
+        // each keystroke in Setup).
+        latch_[off] = v;
+        if (v & 0x04) {
+            LOG_TRACE("sound", "click (level %02X)", status_latch_ & 0x7F);
+            if (audio_) audio_->click(status_latch_ & 0x7Fu);
+        }
         return;
     case 0x12: kbd_->write(0, v); return;
     case 0x13: kbd_->write(1, v); return;

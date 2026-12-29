@@ -34,10 +34,9 @@ void absent_option(Machine& m, const char* name, uint32_t base, uint32_t size);
 
 // The system gate array with the keyboard the options describe plugged in
 // (type, layout, ID, keymap): interrupt controller, timer, straps, keyboard
-// port. `link_channels`: 2 or 3 (SystemGateArray). `alarm`: its tone and
-// speaker gate drive the machine's sound.
-SystemGateArray& system_gate_array(Machine& m, uint64_t clock_hz, uint8_t straps, unsigned link_channels,
-                                   bool alarm);
+// port, and its alarm tone and speaker gate drive the machine's sound.
+// `link_channels`: 2 or 3 (SystemGateArray).
+SystemGateArray& system_gate_array(Machine& m, uint64_t clock_hz, uint8_t straps, unsigned link_channels);
 
 // The line (Twinax) engine with `channels` station channels, its events
 // latched in the gate array's request registers (channels 0 and 1 in the
@@ -60,8 +59,9 @@ DisplayController& display_controller(Machine& m, SystemGateArray& sys, I2cBus& 
                                       const DisplayLayout& layout, bool colour, bool vdo_shim);
 
 // The second serial port (pointing device), whose registers sit in the
-// display controller's page.
-AuxPort& aux_port(Machine& m, SystemGateArray& sys, DisplayController& display);
+// display controller's page. TerminalOptions::pointing_device plugs a
+// device into it ("mouse") or leaves the jack empty ("none" or empty).
+AuxPort& aux_port(Machine& m, SystemGateArray& sys, DisplayController& display, uint64_t clock_hz);
 
 } // namespace parts
 } // namespace em34xx

@@ -173,6 +173,7 @@ void Connection::run_session() {
     bool transparent = false;
     std::vector<uint8_t> buf(8192), reply;
     std::vector<std::vector<uint8_t>> records;
+    bool got_record = false;
     while (!stop_ && state_ != ConnState::Failed) {
         // Backpressure: while the owner has not taken what is queued, leave
         // the rest in the socket (unless a full queue is an error).
@@ -189,6 +190,14 @@ void Connection::run_session() {
         if (full) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         else n = t->recv(buf.data(), buf.size(), 10);
         if (n < 0) {
+            if (codec.device_name_refused() && !got_record) {
+                // RFC 2877 section 6: the host asked for another device name,
+                // got the same one and hung up without sending a record
+                // (observed, OS/400 V5R2: it finishes the option negotiation
+                // first, so the session may already be in transparent mode).
+                fail("host refused device name '" + cfg_.device_name + "' (in use, or not valid for this session)");
+                break;
+            }
             log("connection closed by host");
             if (state_ != ConnState::Failed) state_ = ConnState::Closed;
             break;
@@ -212,6 +221,7 @@ void Connection::run_session() {
                 if (ready && state_ == ConnState::Negotiating) state_ = ConnState::Ready;
             }
             for (auto& rec : records) {
+                got_record = true;
                 if (state_ == ConnState::Failed) break;
                 if (hooks_.on_record && !hooks_.on_record(rec)) continue;
                 std::lock_guard<std::mutex> g(mu_);

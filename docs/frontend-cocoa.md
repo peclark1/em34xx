@@ -15,7 +15,7 @@ ARC, AppKit, everything built in code: no nib or storyboard):
 | File | What |
 | --- | --- |
 | `cocoa_frontend.*` | the app delegate (menus, launch, Finder's open requests, the Dock, quitting), one window controller per terminal (picture, keyboard, toolbar, status bar, profiles and connections, the TLS trust queue) |
-| `cocoa_output_tray.*` | View > Output Tray: the printouts of the terminal's printer, preview, printing, Save Raw, read/unread, delete (written without a Mac, compiled by CI, not yet run) |
+| `cocoa_output_tray.*` | View > Output Tray: the printouts of the terminal's printer, preview, printing, Save Raw, read/unread, delete (written without a Mac; validated by hand on a Mac before 2026-12-22, as reported by the maintainer) |
 | `cocoa_dialogs.*` | ROM images, Settings, profile manager and editor, TLS Settings, Printer Settings, the trust prompt, the invalid-certificate prompt, Keymap, About |
 | `cocoa_util.*` | UTF-8/NSString, sheets run to completion, alerts, Auto Layout helpers, the key code -> HID table, folders, the exception guard |
 | `Info.plist.in` | bundle identity `gent.cyber.em34xx`, the `.em34xx` document type, the local-network usage text, minimum macOS |
@@ -232,11 +232,17 @@ Commands are disabled while a sheet or dialog is up.
   configured; closed lock TLS, dimmed closed lock TLS without verification,
   open lock plain telnet). Left of them, "3 new printouts" (a link-coloured
   button, hidden when nothing is unread) opens the output tray.
+- **Light and dark**: the toolbar's SF Symbols are templates and the
+  status bar draws its orbs and locks in system colours at paint time
+  (`systemGreenColor`, `secondaryLabelColor`...), so both follow the
+  appearance, switched while running included, without glyphs of their
+  own (em34xxw and em34xx-qt have light and dark PNG/BMP glyphs).
 
 ## Output tray
 
 **Status: written without a Mac (2026-12-01); compiled by CI (macos-15,
-universal, no warnings), not yet run or validated on a Mac.** It mirrors em34xx-qt's window (`src/frontend/qt/qt_output_tray.cpp`)
+universal, no warnings). Validated by hand on a Mac before 2026-12-22
+(reported by the maintainer; no details recorded).** It mirrors em34xx-qt's window (`src/frontend/qt/qt_output_tray.cpp`)
 over the shared core in `src/tray` ([output-tray.md](output-tray.md)).
 
 - Each terminal's `Application` gets `enable_output_tray()` before
@@ -304,7 +310,13 @@ and timers keep running meanwhile.
   session that can be the printer), **name prompt**: as em34xxw's, laid out with
   Auto Layout. The sessions are a segmented control (Session 1 ...
   Session N, one per session of the terminal) over one set of fields,
-  where em34xxw has tabs.
+  where em34xxw has tabs. **Protocol** is a pop-up above them
+  and behaves as em34xxw's (docs/frontend-win32.md, "The profile
+  editor"); the segments are hidden for TWX1. **TLS Settings…** and
+  **Printer Settings…** below the fields are the selected session's. This layout is untested by
+  hand. An earlier one, with the pop-up among the session's fields, was
+  validated on a Mac (December 2026): TWX1 chosen in the pop-up and the profile
+  connected to a TWX1 controller (the 2661 card in the Local Testing Harness, docs/twinax-link.md).
 - **Settings** is a window of its own, not a sheet: startup profile,
   default TLS minimum, screen burn-in, ROM Images…, the user
   folder (Show in Finder). Changes apply and are saved at once, with no OK or Cancel, as
@@ -314,11 +326,25 @@ and timers keep running meanwhile.
   seen.
 - **ROM Images**: as em34xxw's, plus files dropped on the list are
   imported; Show in Finder for the ROM folder.
-- **Keymap** and **Key Mapping**: as em34xxw's; Mac key names in the
-  capture box (Control, Option), Command is never captured. **Restore
-  Defaults** restores the **mac** map (Return Enter, fn+Return Field Exit);
-  **Use tn5250 Layout** replaces the entries with the built-in `tn5250`
-  map, after a question.
+- **Keymap** and **Key Mapping**: as em34xxw's (a Layout pop-up and your
+  changes); Mac key names in the capture box (Control, Option), Command is
+  never captured. The default layout, and the one **Restore Defaults**
+  sets, is IBM Personal Communications for Mac keyboards (`mac`: Return
+  Enter, fn+Return Field Exit).
+  Observed (2026-12-21, by hand, macOS 27.3 on arm64, debug build of the
+  `keymap-templates` branch, a separate `EM34XX_USER_DIR`):
+  - a `keymap.toml` in the earlier editors' full form (`base =
+    "positional"` and the 41 rules of `mac`) opens as the Mac layout with no
+    changes, and Cancel leaves the file as it was; choosing Unicomp PC/5250
+    changes the line under the pop-up,
+    and OK writes `base = "unicomp"` alone;
+  - Restore Defaults asks first, then shows the Mac layout with no changes,
+    and OK writes `base = "mac"` alone;
+  - a full copy with one rule edited (Shift+Escape to Attn), one removed
+    (Alt+Pause, Test) and one added (Ctrl+F1, Help) opens as the Mac layout
+    with exactly those three changes, the removed key as `positional`;
+    choosing Unicomp keeps them, and OK writes `base = "unicomp"` and the
+    three rules, the `positional` one first.
 - **Untrusted Certificate**: an alert with the certificate details and
   Stop (the default), Connect, Trust Permanently.
 - **Certificate Not Valid**: a critical alert listing every error and the
@@ -379,10 +405,17 @@ usages by position (`hid_from_keycode()`); modifiers come from
 
 **Edit > Copy (Command+C), Paste (Command+V), Select All (Command+A)**
 and Copy Screen reach the terminal view through the
-normal responder chain. Text fields keep their ordinary Paste behavior.
+normal responder chain. Copy Screen as Image (also in the view's contextual
+menu) puts the picture as drawn on the pasteboard as PNG and TIFF: the status
+row and cursor included, at the window's size, with the CRT rendering if it is
+on and without the selection's highlight. Text fields keep their ordinary Paste behavior.
 Forced key releases do not invoke tap actions. See
 [keyboard.md](keyboard.md#clipboard-paste) for supported text, pacing and
 limitations.
+Observed (2026-12-22, by hand, macOS 26.6.2 on arm64, universal release
+build of `b79923c`, a 3477-FC on line to OS/400 over TN5250): a copy
+of the OfficeVision menu comes out as its text, and pasting into the terminal
+completes in the adaptive mode, multiline paste included.
 
 ## Ending
 
@@ -393,23 +426,73 @@ battery-backed RAM is written, with the settings and the tube's wear
 SIGTERM ends the app as a quit without questions. A terminal that asks to
 end (the emulator's quit request) closes its window without questions,
 once any sheet or dialog on it has gone.
+Observed (2026-12-22, by hand, macOS 26.6.2 on arm64): Quit with a
+dialog open waits for it ("quit requested while a
+dialog is open"), then ends with the NVRAM, `settings.toml` and
+`tube.burn` written.
+
+## Mouse (experimental)
+
+A connection profile can plug a PS/2 mouse into a 3486/3487's
+pointing-device port: Connection Settings, "Enable mouse support"
+(`pointing_device = "mouse"` in the profile; docs/bringup-3486.md).
+Only a terminal type that has the port offers it. Plugging the mouse in or
+out restarts the terminal, as another terminal type does (Connection
+Settings asks first), and its sessions reconnect. A profile that names a
+mouse for a model without the port is refused (`Profile::validate`).
+
+Without the mouse, the host's mouse selects text and the right button opens
+the Copy and Paste menu. With it, the buttons are the
+terminal's: Shift+drag selects text and Shift+right click opens the menu
+(the 5494's own shifted button events, copy and paste, are not
+implemented). The terminal view forwards the host's
+mouse to the terminal's. While the host's pointer is over the picture (the
+raster, not the tube's border or the black around it) the terminal's
+pointer follows it to the cell underneath (`PointerSink::pointer_at`; the
+emulated mouse still sends only relative movement, worked out from where
+the terminal's pointer is). When the host's pointer leaves the picture the
+terminal's is parked in the bottom right cell of the main window, and
+comes straight back from there (docs/bringup-3486.md). Left, right and
+middle are passed on; a press outside the picture is not, a release always
+is. A double click goes on as two presses: the terminal times its own. The
+host's pointer is neither hidden nor confined.
+
+Cocoa specifics: event locations are converted to view points and mapped
+through the picture's rectangle (`_imgRect`, y up), so window size and
+Retina scaling follow; a tracking area reports movement and leaving the
+view (in the key window only); the middle button is `otherMouseDown` with
+button number 2. A click still makes the view first responder.
+
+Observed (2026-12-22, by hand, macOS 26.6.2 on arm64, universal release
+build of `b79923c`, a 3487-HC on line to OS/400 over TN5250): with the mouse
+on, the terminal reports a 348x with a pointing device and pointer button
+events enabled, and Shift+drag selects text that Copy puts on the
+pasteboard. Not yet tried on macOS: the pointer following the host's,
+and clicks reaching the host.
 
 ## Not done / known gaps
 
 - Written without a Mac, compiled by CI only, and not yet run by hand:
-  Use tn5250 Layout in the keymap editor, New Connection taking the model,
+  New Connection taking the model,
   variant and tube of the terminal in front, the profile manager after
-  declined ROM images at launch, the quit request waiting for a sheet, and
+  declined ROM images at launch, and
   the exception guards on quitting, drawing and menu validation.
-- The output tray window (above) was written without a Mac: compiled by
-  CI, not yet run or validated on a Mac.
 - Screen burn-in (docs/burn-in.md) was written without a Mac: compiled by
   CI, not yet run by hand.
-- Sound: no `AudioSink` yet (the alarm is silent), as in em34xxw.
+- Sound: the terminal's alarm and clicker play on the default output
+  through Core Audio, as the terminal's piezo (sound.md), with no sound
+  code in the front end. Settings > Sound turns it off and on in every
+  open terminal (`[sound] enabled` in `settings.toml`). Written without a
+  Mac; observed (2026-12-22, by hand, macOS 26.6.2 on arm64, universal
+  release build): the power-on alarm, the host's alarms and the Settings
+  switch are all heard as expected.
 - Signing with a Developer ID and notarisation are release steps
   (`tools/macos-release.sh`); CI builds are signed ad hoc only, and
   Gatekeeper refuses them on another Mac until allowed in System Settings
   > Privacy & Security.
 - Not sandboxed (no Mac App Store build).
-- Not yet tested by hand on macOS 11–15 or on an Intel Mac (the x86_64
-  slice was run under Rosetta for `em34xx-headless --version` only).
+- Not yet tested by hand on macOS 11–15 or on an Intel Mac. The x86_64
+  slice was run under Rosetta on macOS 26.6.2 (observed, 2026-12-22,
+  universal release build of `b79923c`): the app starts, a 3487-HC goes
+  on line to OS/400 over TN5250 with the mouse on, and Quit and SIGTERM
+  both end it with its NVRAM and settings written.

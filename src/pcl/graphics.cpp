@@ -274,7 +274,7 @@ void Printer::graphics_command(const Command& c) {
         if (!raster_.active)
             break;
         raster_advance(std::max(n, 0) * (300 / env_.raster_resolution));
-        std::fill(raster_.seed.begin(), raster_.seed.end(), 0);
+        std::fill(raster_.seed.begin(), raster_.seed.end(), uint8_t(0));
         break;
 
     // Rectangular area fill, at the cursor, which does not move

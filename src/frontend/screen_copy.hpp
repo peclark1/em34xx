@@ -29,10 +29,15 @@ public:
     bool matches(const ScreenText& s) const {
         return s.valid() && cols_ == s.cols && rows_ == s.rows && raster_rows_ == s.raster_rows;
     }
+    // A press up to one cell left of, right of or above the text (the
+    // tube's dark margin) starts at the nearest cell, so a drag from a
+    // corner of the screen takes in its first row and column. Below the
+    // text is the status row, which is never selected.
     bool begin(const ScreenText& s, const ScreenArea& area, double x, double y) {
         clear();
-        if (!s.valid() || area.w <= 0 || area.h <= 0 ||
-            x < area.x || x >= area.x + area.w || y < area.y ||
+        if (!s.valid() || area.w <= 0 || area.h <= 0) return false;
+        const double cell_w = area.w / s.cols, cell_h = area.h / s.raster_rows;
+        if (x < area.x - cell_w || x >= area.x + area.w + cell_w || y < area.y - cell_h ||
             y >= area.y + area.h * s.rows / s.raster_rows) return false;
         cols_ = s.cols; rows_ = s.rows; raster_rows_ = s.raster_rows;
         anchor_ = end_ = cell(area, x, y);

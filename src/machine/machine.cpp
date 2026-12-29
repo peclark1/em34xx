@@ -178,7 +178,7 @@ bool Machine::remove_breakpoint_at(uint32_t linear) {
 
 void Machine::clear_breakpoints() {
     breakpoints_.clear();
-    std::fill(bp_bitmap_.begin(), bp_bitmap_.end(), 0);
+    std::fill(bp_bitmap_.begin(), bp_bitmap_.end(), uint8_t(0));
 }
 
 void Machine::render(Framebuffer& fb) {
@@ -193,6 +193,17 @@ void Machine::key_event(const HostKeyEvent& ev) {
     if (ev.pressed && qcmd_dispatching()) cancel_qcmd();
     if (ev.pressed && paste_flow_.working()) cancel_paste();
     (keyboard_ ? keyboard_ : &fallback_keyboard_)->host_key(ev);
+}
+
+void Machine::AudioForwarder::send(SoundEvent::Kind kind, unsigned level) {
+    if (!target) return;
+    const uint64_t hz = std::max<uint64_t>(1, machine.model_.clock_hz);
+    const uint64_t cycles = machine.cpu_->cycles();
+    SoundEvent e;
+    e.kind = kind;
+    e.level = uint8_t(std::min(level, 127u));
+    e.time_us = cycles / hz * 1000000 + cycles % hz * 1000000 / hz;
+    target->sound(e);
 }
 
 uint64_t Machine::paste_time_ms() const {
@@ -210,7 +221,7 @@ bool Machine::start_paste(ClipboardPaste queue) {
         queue.resolve_newlines(hid, shift);
     }
     if (!paste_flow_.start(std::move(queue), paste_time_ms(), feedback)) return false;
-    LOG_DEBUG("paste", "paste started: %s", feedback.supported ? "adaptive" : "timed fallback");
+    LOG_DEBUG("paste", "paste started: %s", paste_flow_.adaptive() ? "adaptive" : "timed fallback");
     return true;
 }
 
@@ -224,7 +235,8 @@ void Machine::stop_paste_for_reset() {
 }
 
 void Machine::tick_paste() {
-    const auto feedback = line_host_->paste_feedback();
+    if (!paste_flow_.working()) return;
+    const auto feedback = paste_flow_.adaptive() ? line_host_->paste_feedback() : PasteFeedback{};
     const auto old = paste_flow_.status();
     paste_flow_.advance(paste_time_ms(), feedback, keyboard_ && keyboard_->paste_idle(),
         [this](uint32_t hid) { return keyboard_ ? keyboard_->paste_position(hid) : uint8_t(0); },

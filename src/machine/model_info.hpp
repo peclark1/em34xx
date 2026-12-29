@@ -104,6 +104,11 @@ struct ModelInfo {
     // The state of a declared switch: what `switches` says, else its default;
     // false for one the model does not declare.
     bool option_on(const std::string& id, const std::map<std::string, bool>& switches) const;
+    // What the unit's pointing-device port takes (TerminalOptions::
+    // pointing_device: "mouse"); empty when the unit has no such port, or
+    // none is modelled. A device the model does not list is an invalid
+    // configuration: the terminal does not start (pointing_device_error).
+    std::vector<std::string> pointing_devices;
     std::vector<RomSpec> roms;   // the firmware of every variant that names none of its own
     // The images `variant` runs.
     const std::vector<RomSpec>& roms_of(const ModelVariant& variant) const {
@@ -116,5 +121,9 @@ struct ModelInfo {
 // What a front end shows for a variant: the terminal family's protocol and
 // the variant's description, "5250, colour" or "3270, monochrome".
 std::string variant_label(const ModelInfo& model, const ModelVariant& variant);
+
+// Why a unit of `model` cannot have `device` ("none" or "" for no device)
+// plugged into its pointing-device port; empty when it can.
+std::string pointing_device_error(const ModelInfo& model, const std::string& device);
 
 } // namespace em34xx
